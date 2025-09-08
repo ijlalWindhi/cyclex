@@ -1,0 +1,33 @@
+services:
+  qdrant:
+    image: qdrant/qdrant:latest
+    ports:
+      - "6333:6333"   # REST/UI
+      - "6334:6334"   # gRPC
+    volumes:
+      - qdrant:/qdrant/storage
+
+  api:
+    restart: unless-stopped
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file: .env
+    depends_on:
+      - qdrant
+    ports:
+      - "8000:8000"
+    command: ["/bin/bash","-lc","uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+
+  worker:
+    restart: unless-stopped
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file: .env
+    depends_on:
+      - qdrant
+    command: ["/bin/bash","-lc","celery -A app.tasks.ocr_tasks.celery_app worker -Q ocr --loglevel=INFO"]
+
+volumes:
+  qdrant:
