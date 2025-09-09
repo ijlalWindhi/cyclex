@@ -71,7 +71,11 @@ async def upload_image(file: UploadFile = File(...)):
             status_code=201,
             content={
                 "success": True,
-                "data": upload_response.dict(),
+                "data": {
+                    **upload_response.dict(),
+                    "file_id": str(file_id),
+                    "job_id": str(job_id),
+                },
                 "message": "File uploaded successfully and OCR job queued"
             }
         )
