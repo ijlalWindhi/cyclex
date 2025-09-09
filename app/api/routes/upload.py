@@ -1,4 +1,5 @@
-from fastapi import APIRouter, UploadFile, File, HTTPException
+from fastapi import APIRouter, UploadFile, File
+from fastapi.responses import JSONResponse
 from uuid import uuid4
 from app.core.config import get_settings
 from app.schemas.schemas import UploadResponse, JobStatus, SearchRequest, ClassifyResponse, ClassifyNeighbor
@@ -10,72 +11,224 @@ from app.services.vectorstore import search_text, search_image_vector
 from app.services.image_features import compute_features
 
 settings = get_settings()
-router = APIRouter(prefix="/api")
+router = APIRouter(prefix="/ocr", tags=["ocr"])
 
-@router.post("/upload", response_model=UploadResponse)
+@router.post("/upload")
 async def upload_image(file: UploadFile = File(...)):
-    content = await file.read()
-    object_name = f"{uuid4()}_{file.filename}"
-    upload_bytes(settings.minio_bucket, object_name, content, file.content_type)
-
     db = SessionLocal()
     try:
-        f = models.File(bucket=settings.minio_bucket, object_name=object_name, filename=file.filename, content_type=file.content_type, size=len(content))
+        content = await file.read()
+        if not content:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "success": False,
+                    "message": "Uploaded file is empty",
+                    "error": {
+                        "code": "EMPTY_FILE",
+                        "message": "Uploaded file is empty"
+                    }
+                }
+            )
+        
+        object_name = f"{uuid4()}_{file.filename}"
+        
+        # Upload to storage
+        upload_bytes(settings.minio_bucket, object_name, content, file.content_type)
+
+        # Save file record
+        f = models.File(
+            bucket=settings.minio_bucket, 
+            object_name=object_name, 
+            filename=file.filename, 
+            content_type=file.content_type, 
+            size=len(content)
+        )
         db.add(f)
         db.commit()
         db.refresh(f)
 
         file_id = f.id
+        
+        # Create OCR job
         job = models.OcrJob(file_id=file_id, lang=settings.ocr_lang, status="queued")
         db.add(job)
         db.commit()
         db.refresh(job)
         job_id = job.id
+
+        # Start background task
+        process_job.delay(str(job_id))
+
+        upload_response = UploadResponse(
+            file_id=file_id, 
+            job_id=job_id, 
+            object_name=object_name, 
+            bucket=settings.minio_bucket
+        )
+        
+        return JSONResponse(
+            status_code=201,
+            content={
+                "success": True,
+                "data": upload_response.dict(),
+                "message": "File uploaded successfully and OCR job queued"
+            }
+        )
+        
+    except Exception as e:
+        db.rollback()
+        return JSONResponse(
+            status_code=500,
+            content={
+                "success": False,
+                "message": "Failed to upload file",
+                "error": {
+                    "code": "UPLOAD_ERROR",
+                    "message": f"Failed to upload file: {str(e)}"
+                }
+            }
+        )
     finally:
         db.close()
 
-    process_job.delay(str(job_id))
-
-    return UploadResponse(file_id=file_id, job_id=job_id, object_name=object_name, bucket=settings.minio_bucket)
-
-@router.get("/jobs/{job_id}", response_model=JobStatus)
+@router.get("/jobs/{job_id}")
 def get_job(job_id: str):
     db = SessionLocal()
     try:
         job = db.query(models.OcrJob).filter(models.OcrJob.id == job_id).first()
         if not job:
-            raise HTTPException(status_code=404, detail="Job not found")
-        return JobStatus(job_id=job.id, status=job.status, error=job.error, fields=job.fields, raw_text=job.raw_text)
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "success": False,
+                    "message": "Job not found",
+                    "error": {
+                        "code": "JOB_NOT_FOUND",
+                        "message": "Job not found"
+                    }
+                }
+            )
+        
+        job_status = JobStatus(job_id=job.id, status=job.status, error=job.error, fields=job.fields, raw_text=job.raw_text)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "success": True,
+                "data": job_status.dict(),
+                "message": "Job status retrieved successfully"
+            }
+        )
+    except Exception as e:
+        return JSONResponse(
+            status_code=500,
+            content={
+                "success": False,
+                "message": "Failed to retrieve job status",
+                "error": {
+                    "code": "JOB_GET_ERROR",
+                    "message": f"Failed to retrieve job status: {str(e)}"
+                }
+            }
+        )
     finally:
         db.close()
 
 @router.post("/search")
 def search(req: SearchRequest):
-    return {"results": search_text(req.query, req.top_k)}
+    try:
+        results = search_text(req.query, req.top_k)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "success": True,
+                "data": {"results": results},
+                "message": "Search completed successfully"
+            }
+        )
+    except Exception as e:
+        return JSONResponse(
+            status_code=500,
+            content={
+                "success": False,
+                "message": "Failed to perform search",
+                "error": {
+                    "code": "SEARCH_ERROR",
+                    "message": f"Failed to perform search: {str(e)}"
+                }
+            }
+        )
 
-@router.post("/classify", response_model=ClassifyResponse)
+@router.post("/classify")
 async def classify_image(file: UploadFile = File(...), top_k: int = 7):
-    content = await file.read()
-    vec = compute_features(content)
-    hits = search_image_vector(vec, top_k=top_k)
-    if not hits:
-        return ClassifyResponse(predicted_grade="UNKNOWN", confidence=0.0, neighbors=[])
+    try:
+        content = await file.read()
+        
+        # Validate file content
+        if not content:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "success": False,
+                    "message": "Uploaded file is empty",
+                    "error": {
+                        "code": "EMPTY_FILE",
+                        "message": "Uploaded file is empty"
+                    }
+                }
+            )
+        
+        # Compute features
+        vec = compute_features(content)
+        hits = search_image_vector(vec, top_k=top_k)
+        
+        if not hits:
+            classify_response = ClassifyResponse(predicted_grade="UNKNOWN", confidence=0.0, neighbors=[])
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "success": True,
+                    "data": classify_response.dict(),
+                    "message": "Classification completed - no matches found"
+                }
+            )
 
-    # majority vote grade
-    grades = [h["payload"].get("grade","UNKNOWN") for h in hits if h.get("payload")]
-    votes = {}
-    for i,g in enumerate(grades):
-        votes[g] = votes.get(g, 0) + 1/(i+1)  # bobot rank
-    predicted = max(votes.items(), key=lambda x:x[1])[0]
-    total_w = sum(votes.values())
-    conf = (votes[predicted]/total_w) if total_w>0 else 0.0
+        grades = [h["payload"].get("grade","UNKNOWN") for h in hits if h.get("payload")]
+        votes = {}
+        for i,g in enumerate(grades):
+            votes[g] = votes.get(g, 0) + 1/(i+1)  # bobot rank
+        predicted = max(votes.items(), key=lambda x:x[1])[0]
+        total_w = sum(votes.values())
+        conf = (votes[predicted]/total_w) if total_w>0 else 0.0
 
-    neighbors = [
-        ClassifyNeighbor(
-            score=float(h["score"]),
-            grade=h["payload"].get("grade","-"),
-            license_plate=h["payload"].get("license_plate"),
-            block_name=h["payload"].get("block_name"),
-        ) for h in hits
-    ]
-    return ClassifyResponse(predicted_grade=predicted, confidence=round(conf,3), neighbors=neighbors)
+        neighbors = [
+            ClassifyNeighbor(
+                score=float(h["score"]),
+                grade=h["payload"].get("grade","-"),
+                license_plate=h["payload"].get("license_plate"),
+                block_name=h["payload"].get("block_name"),
+            ) for h in hits
+        ]
+        
+        classify_response = ClassifyResponse(predicted_grade=predicted, confidence=round(conf,3), neighbors=neighbors)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "success": True,
+                "data": classify_response.dict(),
+                "message": "Classification completed successfully"
+            }
+        )
+        
+    except Exception as e:
+        return JSONResponse(
+            status_code=500,
+            content={
+                "success": False,
+                "message": "Failed to classify image",
+                "error": {
+                    "code": "CLASSIFICATION_ERROR",
+                    "message": f"Failed to classify image: {str(e)}"
+                }
+            }
+        )

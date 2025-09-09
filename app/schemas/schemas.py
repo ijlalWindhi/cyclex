@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, EmailStr
 from typing import Optional, Any
 from uuid import UUID
 from typing import List
@@ -30,3 +30,49 @@ class ClassifyResponse(BaseModel):
     predicted_grade: str
     confidence: float
     neighbors: List[ClassifyNeighbor]
+
+class UserCreate(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=8)
+    name: str
+
+class UserOut(BaseModel):
+    id: UUID
+    email: EmailStr
+    name: str
+    role: str
+    is_active: bool
+    is_verified: bool
+    class Config: from_attributes = True
+
+class UserUpdate(BaseModel):
+    name: str | None = None
+    password: str | None = Field(default=None, min_length=8)
+    role: str | None = None
+    is_active: bool | None = None
+
+class LoginIn(BaseModel):
+    email: EmailStr
+    password: str
+
+class OTPVerifyIn(BaseModel):
+    email: EmailStr
+    code: str
+    purpose: str = "login"
+
+class ResendOTPIn(BaseModel):
+    email: EmailStr
+    purpose: str = "login"
+
+class ForgotPasswordIn(BaseModel):
+    email: EmailStr
+
+class ResetPasswordIn(BaseModel):
+    email: EmailStr
+    code: str
+    new_password: str = Field(min_length=8)
+
+class TokenPair(BaseModel):
+    access_token: str
+    refresh_token: str
+    token_type: str = "bearer"

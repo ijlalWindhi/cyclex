@@ -1,5 +1,5 @@
 from pydantic_settings import BaseSettings
-from pydantic import Field
+from pydantic import Field, EmailStr
 from functools import lru_cache
 
 class Settings(BaseSettings):
@@ -34,6 +34,27 @@ class Settings(BaseSettings):
 
     # OCR
     ocr_lang: str = Field(default="eng+ind", alias="OCR_LANG")
+
+    # JWT
+    jwt_secret: str = Field(default="CycleXDev-J3S1c4", alias="JWT_SECRET")
+    jwt_alg: str = Field(default="HS256", alias="JWT_ALG")
+    jwt_access_ttl_min: int = Field(default=15, alias="JWT_ACCESS_TTL_MIN")
+    jwt_refresh_ttl_days: int = Field(default=7, alias="JWT_REFRESH_TTL_DAYS")
+
+    # OTP
+    otp_length: int = Field(default=6, alias="OTP_LENGTH")
+    otp_ttl_min: int = Field(default=10, alias="OTP_TTL_MIN")
+    otp_resend_cooldown_sec: int = Field(default=60, alias="OTP_RESEND_COOLDOWN_SEC")
+    otp_max_attempts: int = Field(default=5, alias="OTP_MAX_ATTEMPTS")
+
+    # Email / SMTP
+    smtp_host: str = Field(default="smtp.example.com", alias="SMTP_HOST")
+    smtp_port: int = Field(default=587, alias="SMTP_PORT")
+    smtp_user: str = Field(default="no-reply@example.com", alias="SMTP_USER")
+    smtp_password: str = Field(default="your-smtp-pass", alias="SMTP_PASSWORD")
+    smtp_tls: bool = Field(default=True, alias="SMTP_TLS")
+    mail_from: EmailStr = Field(default="SGN GenAI <no-reply@example.com>", alias="MAIL_FROM")
+    app_name: str = Field(default="SGN GenAI", alias="APP_NAME")
 
     class Config:
         env_file = ".env"

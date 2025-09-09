@@ -1,6 +1,7 @@
 from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker, DeclarativeBase
+from sqlalchemy.orm import sessionmaker, DeclarativeBase, Session
 from app.core.config import get_settings
+from typing import Generator
 
 settings = get_settings()
 engine = create_engine(settings.sqlalchemy_database_uri, pool_pre_ping=True)
@@ -17,3 +18,10 @@ class Base(DeclarativeBase):
 def init_db():
     from app.db import models  # noqa
     Base.metadata.create_all(bind=engine)
+
+def get_db() -> Generator[Session, None, None]:
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
