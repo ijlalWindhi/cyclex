@@ -10,13 +10,12 @@ API_V1_PREFIX = "/api/v1"
 
 app = FastAPI(title="CycleX Gen-AI SGN", version="0.1.0")
 
-# Konfigurasi CORS
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=settings.cors_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=settings.cors_methods,
+    allow_headers=settings.cors_headers,
 )
 
 @app.on_event("startup")

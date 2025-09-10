@@ -56,6 +56,11 @@ class Settings(BaseSettings):
     mail_from: EmailStr = Field(default="SGN GenAI <no-reply@example.com>", alias="MAIL_FROM")
     app_name: str = Field(default="SGN GenAI", alias="APP_NAME")
 
+    # CORS
+    cors_origins: list[str] = Field(default=["http://localhost:3000"], alias="CORS_ORIGINS")
+    cors_methods: list[str] = Field(default=["POST", "GET", "PATCH", "DELETE"], alias="CORS_METHODS")
+    cors_headers: list[str] = Field(default=["*"], alias="CORS_HEADERS")
+
     class Config:
         env_file = ".env"
         extra = "ignore"
