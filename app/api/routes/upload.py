@@ -2,7 +2,7 @@ from fastapi import APIRouter, UploadFile, File
 from fastapi.responses import JSONResponse
 from uuid import uuid4
 from app.core.config import get_settings
-from app.schemas.schemas import UploadResponse, JobStatus, SearchRequest, ClassifyResponse, ClassifyNeighbor
+from app.schemas.schemas import UploadResponse, JobStatus, SearchRequest, ClassifyResponse, ClassifyNeighbor, FileListResponse, FileDetailResponse
 from app.db.session import SessionLocal
 from app.db import models
 from app.services.storage import upload_bytes
@@ -114,7 +114,19 @@ def get_job(job_id: str):
                 }
             )
         
-        job_status = JobStatus(job_id=job.id, status=job.status, error=job.error, fields=job.fields, raw_text=job.raw_text)
+        job_status = JobStatus(
+            job_id=job.id, 
+            status=job.status, 
+            error=job.error, 
+            fields=job.fields, 
+            raw_text=job.raw_text,
+            license_plate=job.license_plate,
+            quality_grade=job.quality_grade,
+            no_spta=job.no_spta,
+            block_name=job.block_name,
+            block_code=job.block_code,
+            timestamp_info=job.timestamp_info
+        )
         return JSONResponse(
             status_code=200,
             content={

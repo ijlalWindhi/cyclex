@@ -31,9 +31,16 @@ class OcrJob(Base):
     error = Column(Text, nullable=True)
     started_at = Column(DateTime, nullable=True)
     finished_at = Column(DateTime, nullable=True)
-
     raw_text = Column(Text, nullable=True)
     fields = Column(JSON, nullable=True)
+    license_plate = Column(String(20), nullable=True, index=True)
+    quality_grade = Column(String(10), nullable=True, index=True)
+    quality_grade_letter = Column(String(10), nullable=True, index=True)
+    quality_grade_code = Column(String(10), nullable=True, index=True)
+    no_spta = Column(String(20), nullable=True, index=True)
+    block_name = Column(String(100), nullable=True, index=True)
+    block_code = Column(String(50), nullable=True, index=True)
+    timestamp_info = Column(String(100), nullable=True)
 
     file = relationship("File", back_populates="jobs")
 

@@ -40,6 +40,33 @@ def _get_db() -> Session:
     return SessionLocal()
 
 
+def _extract_individual_fields(fields: dict) -> dict:
+    """Extract individual fields from the OCR fields dictionary"""
+    extracted = {}
+    
+    # Map common field names to database columns
+    field_mapping = {
+        'license_plate': ['license_plate', 'no_polisi', 'plate_number'],
+        'quality_grade': ['grade', 'quality_grade', 'nilai_mutu', 'grade'],
+        'quality_grade_letter': ['grade_letter', 'quality_grade', 'nilai_mutu', 'grade'],
+        'quality_grade_code': ['grade_code', 'quality_code', 'kode_mutu', 'code'],
+        'no_spta': ['no_spta', 'spta', 'spta_number'],
+        'block_name': ['block_name', 'nama_blok', 'blok'],
+        'block_code': ['block_code', 'kode_blok', 'code'],
+        'timestamp_raw': ['timestamp_raw', 'waktu', 'datetime', 'time']
+    }
+    
+    for db_field, possible_keys in field_mapping.items():
+        for key in possible_keys:
+            if key in fields and fields[key]:
+                extracted[db_field] = str(fields[key])
+                break
+        else:
+            extracted[db_field] = None
+    
+    return extracted
+
+
 @celery_app.task(
     name="app.tasks.ocr_tasks.process_job",
     bind=True,
@@ -53,7 +80,7 @@ def process_job(self, job_id: str) -> dict:
     Pipeline:
       1) Ambil job & file → unduh gambar dari MinIO
       2) OCR panel hitam per-baris (psm 7) → parse 6 field
-      3) Simpan hasil ke DB (raw_text + fields)
+      3) Simpan hasil ke DB (raw_text + fields + individual columns)
       4) Bentuk teks kanonik (6 baris) → index ke Qdrant (text)
       5) Jika ada grade: hitung fitur visual → index ke Qdrant (image)
     """
@@ -80,9 +107,27 @@ def process_job(self, job_id: str) -> dict:
 
         fields, raw_text = read_overlay_fields(img_bytes)
 
-        # save ocr result to job
+        # Extract individual fields for database columns
+        individual_fields = _extract_individual_fields(fields)
+
+        # save ocr result to job (both original fields and individual columns)
         job.raw_text = raw_text
         job.fields = fields
+        job.license_plate = individual_fields['license_plate']
+        letter = individual_fields['quality_grade_letter'] or ''
+        code = individual_fields['quality_grade_code'] or ''
+        if letter and code:
+            job.quality_grade = f"{letter} / {code}"
+        elif letter or code:
+            job.quality_grade = letter or code
+        else:
+            job.quality_grade = None
+        job.quality_grade_letter = letter
+        job.quality_grade_code = code
+        job.no_spta = individual_fields['no_spta']
+        job.block_name = individual_fields['block_name']
+        job.block_code = individual_fields['block_code']
+        job.timestamp_info = individual_fields['timestamp_raw']
         db.commit()
 
         # ---- canonic document (6 line) for RAG text
@@ -98,15 +143,15 @@ def process_job(self, job_id: str) -> dict:
             logger.exception("Failed upsert_text to Qdrant: %s", e)
 
         try:
-            if fields.get("grade_letter"):
+            if individual_fields['quality_grade_letter'] or fields.get("grade_letter"):
                 vec = compute_features(img_bytes)
                 upsert_image_vector(
                     vec,
                     {
                         "file_id": str(file.id),
-                        "grade": fields["grade_letter"],
-                        "license_plate": fields.get("license_plate"),
-                        "block_name": fields.get("block_name"),
+                        "grade": individual_fields['quality_grade_letter'] or fields.get("grade_letter"),
+                        "license_plate": individual_fields['license_plate'],
+                        "block_name": individual_fields['block_name'],
                     },
                 )
         except Exception as e:

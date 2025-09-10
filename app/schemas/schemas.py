@@ -15,6 +15,12 @@ class JobStatus(BaseModel):
     error: Optional[str] = None
     fields: Optional[dict[str, Any]] = None
     raw_text: Optional[str] = None
+    license_plate: Optional[str] = None
+    quality_grade: Optional[str] = None
+    no_spta: Optional[str] = None
+    block_name: Optional[str] = None
+    block_code: Optional[str] = None
+    timestamp_info: Optional[str] = None
 
 class SearchRequest(BaseModel):
     query: str = Field(..., min_length=2)
@@ -30,6 +36,27 @@ class ClassifyResponse(BaseModel):
     predicted_grade: str
     confidence: float
     neighbors: List[ClassifyNeighbor]
+
+class FileListResponse(BaseModel):
+    file_name: str
+    no_spta: Optional[str] = None
+    quality_grade: Optional[str] = None
+    timestamp: Optional[str] = None
+    status: str
+    file_id: UUID
+    file_size: Optional[str] = None
+
+class FileDetailResponse(BaseModel):
+    file_id: UUID
+    file_name: str
+    file_size: Optional[str] = None
+    file_format: Optional[str] = None
+    license_plate: Optional[str] = None
+    quality_grade: Optional[str] = None
+    no_spta: Optional[str] = None
+    block_name: Optional[str] = None
+    block_code: Optional[str] = None
+    timestamp: Optional[str] = None
 
 class UserCreate(BaseModel):
     email: EmailStr

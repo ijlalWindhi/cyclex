@@ -1,12 +1,23 @@
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import get_settings
 from app.db.session import init_db
-from app.api.routes import auth, user, upload
+from app.api.routes import auth, user, upload, file_management
 import logging
 
 settings = get_settings()
+API_V1_PREFIX = "/api/v1"
 
 app = FastAPI(title="CycleX Gen-AI SGN", version="0.1.0")
+
+# Konfigurasi CORS
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 @app.on_event("startup")
 def on_startup():
@@ -15,10 +26,12 @@ def on_startup():
     except Exception as e:
         logging.exception("init_db failed; API will still start. Please fix DB connectivity.")
 
-app.include_router(upload.router, prefix="/api/v1")
-app.include_router(auth.router, prefix="/api/v1")
-app.include_router(user.router, prefix="/api/v1")
+app.include_router(upload.router, prefix=API_V1_PREFIX)
+app.include_router(file_management.router, prefix=API_V1_PREFIX)
+app.include_router(auth.router, prefix=API_V1_PREFIX)
+app.include_router(user.router, prefix=API_V1_PREFIX)
 
+@app.get(f"{API_V1_PREFIX}/healthz")
 @app.get("/api/v1/healthz")
 def health():
     return {"status": "ok", "env": settings.app_env}
