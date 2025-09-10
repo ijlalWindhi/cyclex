@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import select, update, delete
@@ -69,7 +70,7 @@ async def list_users(
         
         return JSONResponse(
             status_code=200,
-            content={
+            content=jsonable_encoder({
                 "success": True,
                 "data": [UserOut.from_orm(user).dict() for user in users],
                 "meta": {
@@ -83,7 +84,7 @@ async def list_users(
                     }
                 },
                 "message": "Users list retrieved successfully"
-            }
+            })
         )
     except Exception as e:
         return JSONResponse(
