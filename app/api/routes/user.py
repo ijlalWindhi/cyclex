@@ -23,6 +23,7 @@ async def me(user: User = Depends(get_current_user)):
             }
         )
     except Exception as e:
+        print(e)
         return JSONResponse(
             status_code=500,
             content={
@@ -87,6 +88,7 @@ async def list_users(
             })
         )
     except Exception as e:
+        print(e)
         return JSONResponse(
             status_code=500,
             content={
@@ -137,6 +139,7 @@ async def create_user(payload: UserCreate, db: Session = Depends(get_db)):
         )
     except Exception as e:
         db.rollback()
+        print(e)
         return JSONResponse(
             status_code=500,
             content={
@@ -175,6 +178,7 @@ async def get_user(user_id: str, db: Session = Depends(get_db)):
             }
         )
     except Exception as e:
+        print(e)
         return JSONResponse(
             status_code=500,
             content={
@@ -230,6 +234,7 @@ async def update_user(user_id: str, payload: UserUpdate, db: Session = Depends(g
             }
         )
     except Exception as e:
+        print(e)
         db.rollback()
         return JSONResponse(
             status_code=500,
@@ -273,6 +278,7 @@ async def delete_user(user_id: str, db: Session = Depends(get_db)):
             }
         )
     except Exception as e:
+        print(e)
         db.rollback()
         return JSONResponse(
             status_code=500,

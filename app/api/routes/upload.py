@@ -83,6 +83,7 @@ async def upload_image(file: UploadFile = File(...)):
         
     except Exception as e:
         db.rollback()
+        print(e)
         return JSONResponse(
             status_code=500,
             content={
@@ -137,6 +138,7 @@ def get_job(job_id: str):
             })
         )
     except Exception as e:
+        print(e)
         return JSONResponse(
             status_code=500,
             content={
@@ -232,6 +234,7 @@ def retry_job(job_id: str):
         
     except Exception as e:
         db.rollback()
+        print(e)
         return JSONResponse(
             status_code=500,
             content={
@@ -259,6 +262,7 @@ def search(req: SearchRequest):
             }
         )
     except Exception as e:
+        print(e)
         return JSONResponse(
             status_code=500,
             content={
@@ -333,6 +337,7 @@ async def classify_image(file: UploadFile = File(...), top_k: int = 7):
         )
         
     except Exception as e:
+        print(e)
         return JSONResponse(
             status_code=500,
             content={

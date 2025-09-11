@@ -148,6 +148,7 @@ def get_file_detail(file_id: str):
         )
         
     except Exception as e:
+        print(e)
         return JSONResponse(
             status_code=500,
             content={
@@ -277,6 +278,7 @@ def list_files(
         )
         
     except Exception as e:
+        print(e)
         return JSONResponse(
             status_code=500,
             content={

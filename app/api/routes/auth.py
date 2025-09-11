@@ -52,6 +52,7 @@ async def register(payload: UserCreate, db: Session = Depends(get_db)):
         )
     except Exception as e:
         db.rollback()
+        print(e)
         return JSONResponse(
             status_code=500,
             content={
@@ -117,6 +118,7 @@ async def login(data: LoginIn, db: Session = Depends(get_db)):
         })
     except Exception as e:
         db.rollback()
+        print(e)
         return JSONResponse(
             status_code=500,
             content={
@@ -179,6 +181,7 @@ async def verify_otp_login(data: OTPVerifyIn, db: Session = Depends(get_db)):
         )
     except Exception as e:
         db.rollback()
+        print(e)
         return JSONResponse(
             status_code=500,
             content={
@@ -232,6 +235,7 @@ async def resend_otp(data: ResendOTPIn, db: Session = Depends(get_db)):
         )
     except Exception as e:
         db.rollback()
+        print(e)
         return JSONResponse(
             status_code=500,
             content={
@@ -282,6 +286,7 @@ async def forgot_password(data: ForgotPasswordIn, db: Session = Depends(get_db))
         )
     except Exception as e:
         db.rollback()
+        print(e)
         return JSONResponse(
             status_code=500,
             content={
@@ -340,6 +345,7 @@ async def reset_password(data: ResetPasswordIn, db: Session = Depends(get_db)):
         )
     except Exception as e:
         db.rollback()
+        print(e)
         return JSONResponse(
             status_code=500,
             content={
@@ -381,6 +387,7 @@ async def refresh_token(refresh_token: str):
             }
         )
     except Exception as e:
+        print(e)
         return JSONResponse(
             status_code=401,
             content={
