@@ -43,11 +43,11 @@ class FileListResponse(BaseModel):
     quality_grade: Optional[str] = None
     timestamp: Optional[str] = None
     status: str
-    file_id: UUID
+    id: UUID
     file_size: Optional[str] = None
 
 class FileDetailResponse(BaseModel):
-    file_id: UUID
+    id: UUID
     file_name: str
     file_size: Optional[str] = None
     file_format: Optional[str] = None

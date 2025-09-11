@@ -112,7 +112,7 @@ def get_file_detail(file_id: str):
             formatted_timestamp = format_timestamp_for_display(ocr_job.timestamp_info)
         
         file_detail = FileDetailResponse(
-            file_id=file_obj.id,
+            id=file_obj.id,
             file_name=file_obj.filename,
             file_size=format_size(file_obj.size),
             file_format=file_format,
@@ -223,7 +223,7 @@ def list_files(
                 quality_grade=job_obj.quality_grade if job_obj else None,
                 timestamp=formatted_timestamp,
                 status=job_obj.status if job_obj else "no_job",
-                file_id=file_obj.id,
+                id=file_obj.id,
                 file_size=format_size(file_obj.size)
             ))
         
