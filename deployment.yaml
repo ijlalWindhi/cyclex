@@ -35,7 +35,7 @@ spec:
                   - key: kubernetes.io/hostname
                     operator: In
                     values:
-                    -  izy2l01h8ohaep3afp1jbaz
+                    -  izy2l01ss5kkkngtp6lfuhz
       dnsConfig:
         nameservers:
           - 8.8.8.8
@@ -83,7 +83,7 @@ spec:
                   - key: kubernetes.io/hostname
                     operator: In
                     values:
-                    -  izy2l01h8ohaep3afp1jbaz
+                    -  izy2l01ss5kkkngtp6lfuhz
       dnsConfig:
         nameservers:
           - 8.8.8.8
