@@ -1,0 +1,123 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: appname-backend
+  namespace: projectname
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: appname
+  template:
+    metadata:
+      labels:
+        app: appname
+    spec:
+      containers:
+        - name: appname
+          image: userdocker/cyclex-sgn/appname:tagging
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+          command:
+            - "/bin/sh"
+            - "-lc"
+            - "uvicorn app.main:app --host 0.0.0.0 --port 8000"
+          envFrom:
+            - configMapRef:
+                name: be-cyclex-env
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values:
+                    - izy2l01ss5kkkngpr4dbw8z
+      dnsConfig:
+        nameservers:
+          - 8.8.8.8
+          - 8.8.4.4
+      imagePullSecrets:
+        - name: cred-cyclex
+      nodeSelector:
+        kubernetes.io/os: linux
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: appname-beat-worker-1
+  namespace: projectname
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: appname-worker-1
+  template:
+    metadata:
+      labels:
+        app: appname-worker-1
+    spec:
+      containers:
+        - name: appname-worker-1
+          image: userdocker/cyclex-sgn/appname:tagging
+          ports:
+            - name: tcp
+              containerPort: 8000
+              protocol: TCP
+          command:
+            - "/bin/sh"
+            - "-c"
+            - "/bin/bash","-lc","celery -A app.tasks.ocr_tasks.celery_app worker -Q ocr --loglevel=INFO"
+          envFrom:
+            - configMapRef:
+                name: be-cyclex-env
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values:
+                    - izy2l01ss5kkkngpr4dbw8z
+      dnsConfig:
+        nameservers:
+          - 8.8.8.8
+          - 8.8.4.4
+      imagePullSecrets:
+        - name: cred-cyclex
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: appname-service
+  namespace: projectname
+spec:
+  ports:
+    - name: http
+      port: 80
+      protocol: TCP
+      targetPort: 8000
+  selector:
+    app: appname
+  type: ClusterIP
+
+---
+apiVersion: traefik.containo.us/v1alpha1
+kind: IngressRoute
+metadata:
+  name: appname-service
+spec:
+  entryPoints:
+    - web
+  routes:
+  - match: Host(`api-cyclex.jesica.id`) && PathPrefix(`/`)
+    kind: Rule
+    services:
+    - name: appname-service
+      port: 80
