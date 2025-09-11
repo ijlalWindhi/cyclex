@@ -13,8 +13,8 @@ def get_client() -> QdrantClient:
     return QdrantClient(
         host=settings.qdrant_host,
         port=settings.qdrant_port,
-        api_key=settings.qdrant_api_key,
-        https=False,
+        api_key=settings.qdrant_api_key or None,
+        https=settings.qdrant_https,
         prefer_grpc=False,
         timeout=30.0,
     )

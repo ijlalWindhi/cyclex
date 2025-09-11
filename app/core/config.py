@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     qdrant_api_key: str | None = Field(default=None, alias="QDRANT_API_KEY")
     qdrant_collection: str = Field(default="sgn_docs", alias="QDRANT_COLLECTION")
     qdrant_url: str | None = Field(default=None, alias="QDRANT_URL")
+    qdrant_https: bool = Field(default=False, alias="QDRANT_HTTPS")
     qdrant_img_collection: str = Field(default="sgn_cane_img", alias="QDRANT_IMG_COLLECTION")
 
     # RabbitMQ / Celery
