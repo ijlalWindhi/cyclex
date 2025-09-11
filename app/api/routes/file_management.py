@@ -10,6 +10,7 @@ from app.core.config import get_settings
 from app.schemas.schemas import FileListResponse, FileDetailResponse
 from app.db.session import SessionLocal
 from app.db import models
+from app.services.storage import presigned_get
 
 settings = get_settings()
 router = APIRouter(prefix="/file-management", tags=["file management"])
@@ -98,15 +99,27 @@ def get_file_detail(file_id: str):
         
         # Get the related OCR job
         ocr_job = db.query(models.OcrJob).filter(models.OcrJob.file_id == file_obj.id).first()
-        
-        # Get file format from content_type or filename
+
+        # Get file format
         file_format = None
         if file_obj.content_type:
             file_format = file_obj.content_type.split('/')[-1].upper()
         elif '.' in file_obj.filename:
             file_format = file_obj.filename.split('.')[-1].upper()
-        
-        # Format timestamp for display
+
+        file_url = None
+        try:
+            file_url = presigned_get(
+                bucket=file_obj.bucket,
+                object_name=file_obj.object_name,
+                expires_minutes=60,
+                content_type=file_obj.content_type,
+                filename=file_obj.filename,
+            )
+        except Exception:
+            file_url = None
+
+        # Format timestamp untuk display
         formatted_timestamp = None
         if ocr_job and ocr_job.timestamp_info:
             formatted_timestamp = format_timestamp_for_display(ocr_job.timestamp_info)
@@ -116,6 +129,7 @@ def get_file_detail(file_id: str):
             file_name=file_obj.filename,
             file_size=format_size(file_obj.size),
             file_format=file_format,
+            file_url=file_url,
             license_plate=ocr_job.license_plate if ocr_job else None,
             quality_grade=ocr_job.quality_grade if ocr_job else None,
             no_spta=ocr_job.no_spta if ocr_job else None,

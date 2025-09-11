@@ -51,6 +51,7 @@ class FileDetailResponse(BaseModel):
     file_name: str
     file_size: Optional[str] = None
     file_format: Optional[str] = None
+    file_url: Optional[str] = None
     license_plate: Optional[str] = None
     quality_grade: Optional[str] = None
     no_spta: Optional[str] = None
