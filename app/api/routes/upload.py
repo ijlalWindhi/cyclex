@@ -1,12 +1,13 @@
 from fastapi import APIRouter, UploadFile, File
 from fastapi.responses import JSONResponse
+from fastapi.encoders import jsonable_encoder
 from uuid import uuid4
 from app.core.config import get_settings
 from app.schemas.schemas import UploadResponse, JobStatus, SearchRequest, ClassifyResponse, ClassifyNeighbor, FileListResponse, FileDetailResponse
 from app.db.session import SessionLocal
 from app.db import models
 from app.services.storage import upload_bytes
-from app.tasks.ocr_tasks import process_job
+from app.tasks.ocr_tasks import process_job, celery_app
 from app.services.vectorstore import search_text, search_image_vector
 from app.services.image_features import compute_features
 
@@ -129,11 +130,11 @@ def get_job(job_id: str):
         )
         return JSONResponse(
             status_code=200,
-            content={
+            content=jsonable_encoder({
                 "success": True,
                 "data": job_status.dict(),
                 "message": "Job status retrieved successfully"
-            }
+            })
         )
     except Exception as e:
         return JSONResponse(
@@ -144,6 +145,101 @@ def get_job(job_id: str):
                 "error": {
                     "code": "JOB_GET_ERROR",
                     "message": f"Failed to retrieve job status: {str(e)}"
+                }
+            }
+        )
+    finally:
+        db.close()
+
+@router.post("/jobs/{job_id}/retry")
+def retry_job(job_id: str):
+    db = SessionLocal()
+    try:
+        job = db.query(models.OcrJob).filter(models.OcrJob.id == job_id).first()
+        
+        if not job:
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "success": False,
+                    "message": "Job not found",
+                    "error": {
+                        "code": "JOB_NOT_FOUND",
+                        "message": f"Job with ID {job_id} not found"
+                    }
+                }
+            )
+
+        if job.status != "error":
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "success": False,
+                    "message": f"Job cannot be retried. Current status: {job.status}",
+                    "error": {
+                        "code": "INVALID_STATUS",
+                        "message": f"Only jobs with 'error' status can be retried. Current status: {job.status}"
+                    }
+                }
+            )
+
+        file = db.query(models.File).filter(models.File.id == job.file_id).first()
+        if not file:
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "success": False,
+                    "message": "Associated file not found",
+                    "error": {
+                        "code": "FILE_NOT_FOUND",
+                        "message": f"File with ID {job.file_id} associated with this job not found"
+                    }
+                }
+            )
+        
+        # Reset job status dan error info untuk retry
+        job.status = "queued"
+        job.error = None
+        job.started_at = None
+        job.finished_at = None
+
+        job.raw_text = None
+        job.fields = None
+        job.license_plate = None
+        job.quality_grade = None
+        job.quality_grade_letter = None
+        job.quality_grade_code = None
+        job.no_spta = None
+        job.block_name = None
+        job.block_code = None
+        job.timestamp_info = None
+        
+        db.commit()
+        process_job.delay(str(job_id))
+        
+        return JSONResponse(
+            status_code=200,
+            content={
+                "success": True,
+                "data": {
+                    "job_id": str(job_id),
+                    "status": "queued",
+                    "message": "Job has been queued for retry"
+                },
+                "message": "Job retry initiated successfully"
+            }
+        )
+        
+    except Exception as e:
+        db.rollback()
+        return JSONResponse(
+            status_code=500,
+            content={
+                "success": False,
+                "message": "Failed to retry job",
+                "error": {
+                    "code": "RETRY_ERROR",
+                    "message": f"Failed to retry job: {str(e)}"
                 }
             }
         )
