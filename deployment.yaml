@@ -70,7 +70,7 @@ spec:
               protocol: TCP
           command:
             - "/bin/sh"
-            - "-c"
+            - "-lc"
             - "celery -A app.tasks.ocr_tasks.celery_app worker -Q ocr --loglevel=INFO"
           envFrom:
             - configMapRef:
