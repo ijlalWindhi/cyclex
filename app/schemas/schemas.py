@@ -39,6 +39,7 @@ class ClassifyResponse(BaseModel):
 
 class FileListResponse(BaseModel):
     file_name: str
+    file_url: Optional[str] = None
     no_spta: Optional[str] = None
     quality_grade: Optional[str] = None
     timestamp: Optional[str] = None

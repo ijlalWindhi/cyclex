@@ -230,6 +230,19 @@ def list_files(
             formatted_timestamp = None
             if job_obj and job_obj.timestamp_info:
                 formatted_timestamp = format_timestamp_for_display(job_obj.timestamp_info)
+
+            # Generate presigned URL seperti di detail
+            file_url = None
+            try:
+                file_url = presigned_get(
+                    bucket=file_obj.bucket,
+                    object_name=file_obj.object_name,
+                    expires_minutes=60,
+                    content_type=file_obj.content_type,
+                    filename=file_obj.filename,
+                )
+            except Exception:
+                file_url = None
             
             files_data.append(FileListResponse(
                 file_name=file_obj.filename,
@@ -238,7 +251,8 @@ def list_files(
                 timestamp=formatted_timestamp,
                 status=job_obj.status if job_obj else "no_job",
                 id=file_obj.id,
-                file_size=format_size(file_obj.size)
+                file_size=format_size(file_obj.size),
+                file_url=file_url
             ))
         
         total_pages = math.ceil(total_count / page_size)
