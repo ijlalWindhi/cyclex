@@ -4,6 +4,7 @@ from app.core.config import get_settings
 from app.db.session import init_db
 from app.api.routes import auth, user, upload, file_management
 import logging
+from app.services.storage import test_minio_connection
 
 settings = get_settings()
 API_V1_PREFIX = "/api/v1"
@@ -22,6 +23,7 @@ app.add_middleware(
 def on_startup():
     try:
         init_db()
+        test_minio_connection()
     except Exception as e:
         logging.exception("init_db failed; API will still start. Please fix DB connectivity.")
 
