@@ -253,7 +253,7 @@ def list_files(
                 status=job_obj.status if job_obj else "no_job",
                 id=file_obj.id,
                 file_size=format_size(file_obj.size),
-                file_url=file_url
+                file_url=file_url,
                 job_id=job_obj.id if job_obj else None
             ))
         
