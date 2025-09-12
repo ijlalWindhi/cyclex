@@ -33,6 +33,5 @@ app.include_router(auth.router, prefix=API_V1_PREFIX)
 app.include_router(user.router, prefix=API_V1_PREFIX)
 
 @app.get(f"{API_V1_PREFIX}/healthz")
-@app.get("/api/v1/healthz")
 def health():
     return {"status": "ok", "env": settings.app_env}
