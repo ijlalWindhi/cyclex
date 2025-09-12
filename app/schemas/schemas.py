@@ -45,6 +45,7 @@ class FileListResponse(BaseModel):
     timestamp: Optional[str] = None
     status: str
     id: UUID
+    job_id: UUID
     file_size: Optional[str] = None
 
 class FileDetailResponse(BaseModel):
