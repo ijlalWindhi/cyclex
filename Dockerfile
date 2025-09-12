@@ -14,7 +14,5 @@ RUN pip install --upgrade pip && pip install --no-cache-dir -r /app/requirements
 COPY app /app/app
 COPY .env /app/app
 
-RUN useradd -m appuser && chown -R appuser:appuser /app
-USER appuser
 
 EXPOSE 8000
