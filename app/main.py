@@ -23,7 +23,7 @@ app.add_middleware(
 def on_startup():
     try:
         init_db()
-        test_minio_connection()
+        # test_minio_connection()
     except Exception as e:
         logging.exception("init_db failed; API will still start. Please fix DB connectivity.")
 
