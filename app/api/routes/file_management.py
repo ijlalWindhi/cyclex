@@ -323,20 +323,25 @@ def list_files(
         # Format response
         format_start = time.time()
         files_data = []
+        logger.debug(f"Formatting {len(files_jobs)} records")
         for i, (file_obj, job_obj) in enumerate(files_jobs):
+            logger.debug(f"Processing item {i+1}/{len(files_jobs)}: {file_obj.filename}")
             item_start = time.time()
             
             # Format timestamp for display
             timestamp_format_start = time.time()
             formatted_timestamp = None
             if job_obj and job_obj.timestamp_info:
+                logger.debug(f"Item {i+1} timestamp_info: {job_obj.timestamp_info}")
                 formatted_timestamp = format_timestamp_for_display(job_obj.timestamp_info)
+                logger.debug(f"Item {i+1} formatted timestamp: {formatted_timestamp}")
             timestamp_format_time = time.time()
             
             # Generate presigned URL
             presign_start = time.time()
             file_url = None
             try:
+                logger.debug(f"Item {i+1} generating presigned URL")
                 file_url = presigned_get(
                     bucket=file_obj.bucket,
                     object_name=file_obj.object_name,
@@ -362,6 +367,7 @@ def list_files(
                 file_url=file_url,
                 job_id=job_obj.id if job_obj else None
             ))
+            logger.debug(f"Item {i+1} formatted - Timestamp: {timestamp_format_time - timestamp_format_start:.4f}s, Presign: {time.time() - presign_start:.4f}s")
             
             item_time = time.time()
             if item_time - item_start > 0.1:  # Log slow items (>100ms)
