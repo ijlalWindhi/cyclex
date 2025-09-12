@@ -140,3 +140,25 @@ def test_minio_connection():
     except Exception as e:
         print(f"MinIO connection failed: {str(e)}")
         return False
+    
+def test_simple_connection():
+    try:
+        client = Minio(
+            "minio.jesica.id:443",
+            access_key="iNUz4r62bfzHpTtcJYJ5",
+            secret_key="eINGEj32BBSZpQoIxvAEGdcBB5vlOsxu7LvlFrpv",
+            secure=True
+        )
+        buckets = client.list_buckets()
+        print(f"Success! Found {len(buckets)} buckets")
+        return True
+    except Exception as e:
+        print(f"Connection failed: {e}")
+        return False
+    
+def debug_endpoint():
+    from app.core.config import get_settings
+    settings = get_settings()
+    print(f"MINIO_ENDPOINT: '{settings.minio_endpoint}'")
+    print(f"MINIO_SECURE: {settings.minio_secure}")
+    print(f"Type of MINIO_SECURE: {type(settings.minio_secure)}")
