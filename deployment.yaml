@@ -72,6 +72,7 @@ spec:
           command:
             - "/bin/sh"
             - "-lc"
+            - "echo \"10.192.41.11    minio.jesica.id\" >> /etc/hosts"
             - "celery -A app.tasks.ocr_tasks.celery_app worker -Q ocr --loglevel=INFO"
           envFrom:
             - configMapRef:
