@@ -1,9 +1,13 @@
 from __future__ import annotations
-import cv2, numpy as np, pytesseract, re
-from PIL import Image
+import re
 from typing import Dict, Any, List, Tuple
+
+import cv2
+import numpy as np
+import pytesseract
+from PIL import Image
 import dateparser
-from datetime import timezone, timedelta
+from datetime import timezone, timedelta, datetime
 
 # ========= ROI (bottom black panel) =========
 def _find_overlay_roi(gray: np.ndarray) -> np.ndarray:
@@ -16,8 +20,8 @@ def _find_overlay_roi(gray: np.ndarray) -> np.ndarray:
     if cnts:
         x, y, wc, hc = cv2.boundingRect(max(cnts, key=cv2.contourArea))
         y += int(h * 0.45)
-        return gray[max(y-4,0):min(y+hc+4,h), max(x-4,0):min(x+wc+4,w)]
-    return gray[int(h*0.60):h, :]
+        return gray[max(y - 4, 0):min(y + hc + 4, h), max(x - 4, 0):min(x + wc + 4, w)]
+    return gray[int(h * 0.60):h, :]
 
 # ========= Preprocess + OCR multi-pass =========
 def _prep_variants(roi_gray: np.ndarray) -> List[np.ndarray]:
@@ -51,23 +55,35 @@ def _ocr_all(variants: List[np.ndarray]) -> str:
     return "\n".join(uniq)
 
 # ========= Regex helpers =========
+BLK_WORD    = r"b[l1i][o0]k"
 POLI_LBL    = re.compile(r"(?i)n[^a-z0-9]{0,3}o[^a-z0-9]{0,6}p[o0]l[i1]s[i1]i")
 SPTA_LBL    = re.compile(r"(?i)(no[^a-z0-9]{0,6})?s[^a-z0-9]{0,3}p[^a-z0-9]{0,3}t[^a-z0-9]{0,3}a")
-NBLOK_LBL   = re.compile(r"(?i)nama[^a-z0-9]{0,6}blok")
-KBLOK_LBL   = re.compile(r"(?i)kode[^a-z0-9]{0,6}blok")
+NBLOK_LBL   = re.compile(rf"(?i)nama[^a-z0-9]{{0,6}}{BLK_WORD}")
+KBLOK_LBL   = re.compile(rf"(?i)k[o0]d[e3][^a-z0-9]{{0,6}}{BLK_WORD}")
 MUTU_LBL    = re.compile(r"(?i)nilai[^a-z0-9]{0,6}mutu")
+
 DOW_SRC     = r"(?:mon|tue|wed|thu|fri|sat|sun)"
 MONTH_SRC   = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)"
 DOW_RE      = re.compile(rf"\b{DOW_SRC}\b", re.I)
 MONTH_RE    = re.compile(rf"\b{MONTH_SRC}\b", re.I)
+TIME_RE     = re.compile(r"\b\d{1,2}[:.]\d{2}(?::?\d{2})?\b")  # 7:52 / 07.52.14
+GMT_RE      = re.compile(r"(?i)gmt\s*[+\-]?\s*\d{3,4}")
+WAKTU_RE    = re.compile(r"(?i)(?:waktu\s+indochina|indochina\s+time)")
+
 PLATE_RE    = re.compile(r"[A-Z]{1,2}\s*\d{3,5}\s*[A-Z]{1,3}")
-GRADE_RE    = re.compile(r"([ABC])\s*[/|I]\s*(MT[0-9O]{2})", re.I)
+GRADE_RE    = re.compile(r"([ABCDEFGHIJKLMNOPQRSTUVWXYZ])\s*[/|I]\s*(MT[0-9O]{2})", re.I)
+
+# === Fallback span untuk "Nama Blok" (menangkap lintas-baris hingga label berikutnya) ===
+NBLOK_SPAN_RE = re.compile(
+    rf"nama\s+{BLK_WORD}\s*:\s*(.+?)(?=\n\s*(?:no\s+p[o0]l[i1]si|nilai\s+mutu|no\s*spta|k[o0]d[e3]\s+{BLK_WORD})\b|$)",
+    re.I | re.S
+)
 
 def _norm_spaces(s: str) -> str: return re.sub(r"\s+"," ", s).strip()
 def _fix_chars(s: str) -> str:
     return (s.replace("—","-").replace("丨","|").replace("∣","|")
-             .replace("；",":").replace("：",":").replace("’","'").replace("`","'"))
-
+             .replace("；",":").replace("：",":").replace("’","'").replace("`","'")
+             .replace("•","."))
 def _only_an(s: str) -> str: return re.sub(r"[^A-Z0-9]","", s.upper())
 
 # ========= License plate robust =========
@@ -98,80 +114,207 @@ def _parse_plate(part: str) -> str | None:
         return f"{pfx} {dig} {sfx}"
     return None
 
+# ========= Helpers ambil nilai lintas baris =========
+LABEL_GUARD_RE = re.compile(
+    rf"(?i)(no\s+p[o0]l[i1]si|nilai\s+mutu|no\s*spta|nama\s+{BLK_WORD}|k[o0]d[e3]\s+{BLK_WORD})"
+)
+
+def _value_after_colon(lines: List[str], i: int) -> str:
+    """
+    Ambil isi setelah ':' pada baris i.
+    """
+    cur = _fix_chars(lines[i])
+    part = cur.split(":", 1)[1] if ":" in cur else cur
+    part = part.strip()
+    if i + 1 < len(lines):
+        nxt = _fix_chars(lines[i + 1])
+        if not LABEL_GUARD_RE.search(nxt):
+            part = _norm_spaces((part + " " + nxt).strip())
+    return part
+
 # ========= Cleaners =========
 def _clean_block_name(part: str) -> str:
+    # potong jika ikut terseret label lain/timestamp
     cut_tokens = [
-        r"\bKODE\s*BLOK\b", r"\bT[RS]S\b", r"\bTRT\b", r"\bHG\b", r"\bKD\b",
-        r"\bGMT\b", r"\bWAKTU\b",
-        rf"\b{DOW_SRC}\b", rf"\b{MONTH_SRC}\b",
+        r"\bK[o0]DE\s*"+BLK_WORD+r"\b", r"\bT[RS]S\b", r"\bTRT\b", r"\bHG\b", r"\bKD\b",
+        r"\bGMT\b", r"\bWAKTU\b", r"\bINDOCHINA\b", r"\bTIME\b", rf"\b{DOW_SRC}\b", rf"\b{MONTH_SRC}\b",
     ]
-    p = part
+    p = _fix_chars(part)
     for tok in cut_tokens:
         p = re.split(tok, p, flags=re.I)[0]
+
+    # bersihkan tapi pertahankan pola 'V.1', 'V.12', 'V12'
+    keep_v = re.search(r"\bV\.?\d{1,2}\b", p, flags=re.I)
     name = re.sub(r'[^A-Za-z0-9 ./_\-]+',' ', p).upper()
     name = _norm_spaces(name)
-    toks = name.split()
-    while toks and toks[-1] in {"I","V","X","NE","NA","N","A"}:
-        toks.pop()
-    return " ".join(toks) if toks else "-"
+
+    # jika ada pola V.xx, potong tepat sampai di sana
+    m_v = list(re.finditer(r"\bV\.?\d{1,2}\b", name))
+    if m_v:
+        name = name[:m_v[-1].end()].strip()
+
+    # hentikan jika bertemu angka panjang (biasanya awal 'Kode Blok')
+    name = re.split(r"\b\d{4,}\b", name)[0].strip()
+
+    if not keep_v:
+        # join huruf tunggal di ujung jika kemungkinan hasil OCR mis-split (e.g. 'GENITR I')
+        toks = name.split()
+        if len(toks) >= 2 and toks[-1] in {"I","V","X","A","N"} and toks[-2].isalpha() and len(toks[-2]) >= 3:
+            toks[-2] = toks[-2] + toks[-1]
+            toks.pop()
+        if len(toks) >= 3 and toks[-2] in {"I","V","X","A","N"} and toks[-3].isalpha() and len(toks[-3]) >= 3:
+            toks[-3] = toks[-3] + toks[-2]
+            del toks[-2]
+        # buang “ekor” berisi banyak token 1–2 huruf (noise OCR)
+        tail = 0
+        for t in reversed(toks):
+            if len(t) <= 2:
+                tail += 1
+            else:
+                break
+        if tail >= 3:
+            toks = toks[:-tail]
+        while toks and toks[-1] in {"I","V","X","NE","NA","N","A"}:
+            toks.pop()
+        name = " ".join(toks)
+
+    return name if name else "-"
 
 def _parse_block_code(part: str, full_text: str) -> str:
+    # Normalisasi typo umum
     p = (part.upper().replace("IIG","II HG").replace("IHK","I HG")
-                  .replace("|","/").replace("O","0").replace("TRI","TRT"))
-    p = re.split(rf"\b(GMT|WAKTU|INDOCHINA|{DOW_SRC}|{MONTH_SRC})\b", p, flags=re.I)[0]
-    num = re.search(r"\b\d{6,9}\b", p)
-    typ = re.search(r"\b(T[RS]S|TRT)\s*[- ]\s*[I1]{1,3}\b", p)
-    suf = re.search(r"\b(HG|KD)\b", p)
-    if num and (typ or suf):
-        roman = re.sub(r"1","I", typ.group(0), flags=re.I).replace(" ", "") if typ else "TSS-II"
-        tag = suf.group(1) if suf else "HG"
-        return f"{num.group(0)} / {roman} {tag}".strip()
+                  .replace("|","/").replace("O","0").replace("TRI","TRT")
+                  .replace("—","-").replace("–","-"))
+    joined = p
 
-    gtyp = re.search(r"\b(T[RS]S|TRT)\s*[- ]\s*[I1]{1,3}\s*(HG|KD)\b", full_text.upper())
-    if num and gtyp:
-        roman = re.sub(r"1","I", gtyp.group(0), flags=re.I)
-        return f"{num.group(0)} / {_norm_spaces(roman)}"
+    # Cari angka + tipe (lebih toleran terhadap I/1, '/'/'|')
+    roman = r"(?:I{1,3}|1{1,3}|I1|1I)"
+    typ   = rf"(?:T[RS]S|TRT)\s*[- ]\s*{roman}"
+    suf   = r"(?:HG|KD)"
+    num   = re.search(r"\b\d{6,9}\b", joined)
+    tpat  = re.search(rf"{typ}", joined)
+    spat  = re.search(rf"{typ}\s*(?:/)?\s*{suf}\b", joined)
+
+    # fallback: lihat seluruh teks agar bisa grab 'TSS-II HG' jika terpisah
+    if not (num and (tpat or spat)):
+        whole = full_text.upper().replace("|","/").replace("O","0")
+        if not num:
+            num = re.search(r"\b\d{6,9}\b", whole)
+        if not (tpat or spat):
+            spat = re.search(rf"{typ}\s*(?:/)?\s*{suf}\b", whole)
+            if not spat:
+                tpat = re.search(rf"{typ}", whole)
+
     if num:
-        return num.group(0)
-    return _norm_spaces(re.sub(r'[^A-Z0-9 /_-]+',' ', p))
+        # Jika sudah lengkap (spat mengandung HG/KD), pakai apa adanya → hindari 'HG HG'
+        if spat:
+            rtxt = re.sub(r"1", "I", spat.group(0))
+            rtxt = _norm_spaces(rtxt.replace(" - ", "-").replace(" -", "-").replace("- ", "-"))
+            return f"{num.group(0)} / {rtxt}"
 
-def _cut_from_dow(s: str) -> str:
-    m = DOW_RE.search(s)
-    return _norm_spaces(s[m.start():]) if m else _norm_spaces(s)
+        # Hanya tipe (tpat) → tambahkan suffix bila ketemu di teks, kalau tidak default HG
+        if tpat:
+            rtxt = re.sub(r"1", "I", tpat.group(0))
+            rtxt = _norm_spaces(rtxt.replace(" - ", "-").replace(" -", "-").replace("- ", "-"))
+            end = re.search(r"\b(HG|KD)\b", joined) or re.search(r"\b(HG|KD)\b", full_text.upper())
+            tag = end.group(1) if end else "HG"
+            return f"{num.group(0)} / {rtxt} {tag}"
+
+        # minimal: angka saja
+        return num.group(0)
+
+    # terakhir, bersihkan karakter non-informasi
+    return _norm_spaces(re.sub(r'[^A-Z0-9 /_-]+',' ', joined))
+
+def _cut_from_dow_or_time(s: str) -> str:
+    # Potong ke bagian yang paling "tanggal/jam"
+    if DOW_RE.search(s):
+        return _norm_spaces(s[DOW_RE.search(s).start():])
+    if GMT_RE.search(s):
+        return _norm_spaces(s[max(0, GMT_RE.search(s).start()-12):])
+    if TIME_RE.search(s):
+        return _norm_spaces(s[max(0, TIME_RE.search(s).start()-20):])
+    return _norm_spaces(s)
+
+# --- helper aman untuk jam: pastikan tepat 3 bagian (HH,MM,SS)
+def _hms_from_text(txt: str) -> Tuple[int, int, int]:
+    parts = [p for p in re.split(r"[:.]", txt) if p != ""]
+    while len(parts) < 3:
+        parts.append("0")
+    parts = parts[:3]
+    try:
+        h, m, s = int(parts[0]), int(parts[1]), int(parts[2])
+    except Exception:
+        h, m, s = 0, 0, 0
+    h = max(0, min(23, h))
+    m = max(0, min(59, m))
+    s = max(0, min(59, s))
+    return h, m, s
+
+def _tz_label_from_text(s: str) -> str:
+    m = re.search(r"(?i)\(([^)]*indochina[^)]*)\)", s)
+    if m:
+        inner = re.sub(r"\s+"," ", m.group(1)).strip()
+        inner = " ".join(w.capitalize() for w in inner.split())
+        return f"({inner})"
+    m2 = re.search(r"(?i)\bindochina\s+(time|waktu)\b", s)
+    if m2:
+        word = m2.group(1).lower()
+        if word == "waktu":
+            return "(Waktu Indochina)"
+        return "(Indochina Time)"
+    m3 = re.search(r"(?i)\b(waktu)\s+indochina\b", s)
+    if m3:
+        return "(Waktu Indochina)"
+    return "(Indochina Time)"
 
 def _canon_timestamp(ts_line: str) -> str:
-    s = ts_line.replace("|"," ").replace("’","").replace("‘","").replace("`","")
-    s = _cut_from_dow(s)
-    m = re.search(r"\b(\d{1,2})\D+(\d{2})(?:\D+(\d{2}))?\b", s)
-    if m:
-        hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
-        s = re.sub(r"\b(\d{1,2})\D+(\d{2})(?:\D+(\d{2}))?\b", f"{hh:02d}:{mm:02d}:{ss:02d}", s, count=1)
+    s = _fix_chars(ts_line).replace("|"," ").replace("’","").replace("‘","")
+    s = _cut_from_dow_or_time(s)
+    s = (s.replace("GMT+O","GMT+0")
+           .replace("GMT+ 0700","GMT+0700")
+           .replace("GMT +0700","GMT+0700")
+           .replace(".", ":"))
+    hm = TIME_RE.search(s)
+    if hm:
+        hh, mm, ss = _hms_from_text(hm.group(0))
+        s = s[:hm.start()] + f"{hh:02d}:{mm:02d}:{ss:02d}" + s[hm.end():]
+
+    tz_label = _tz_label_from_text(ts_line)
+
     dt = dateparser.parse(s, languages=["id","en"])
     if not dt:
-        if m:
-            hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
-            dow = (DOW_RE.search(s).group(0).title() if DOW_RE.search(s) else "Fri")
-            mon = (MONTH_RE.search(s).group(0).title() if MONTH_RE.search(s) else "Aug")
-            day = re.search(r"\b\d{1,2}\b", s).group(0) if re.search(r"\b\d{1,2}\b", s) else "02"
-            y   = re.search(r"\b20\d{2}\b", s)
-            y   = y.group(0) if y else "2024"
-            return f"{dow} {mon} {int(day):02d} {y} {hh:02d}:{mm:02d}:{ss:02d} GMT+0700 (Waktu Indochina)"
-        return _norm_spaces(s)
+        dow = (DOW_RE.search(s).group(0).title() if DOW_RE.search(s) else "Fri")
+        mon = (MONTH_RE.search(s).group(0).title() if MONTH_RE.search(s) else "Aug")
+        day_m = re.search(r"\b\d{1,2}\b", s)
+        day = f"{int(day_m.group(0)):02d}" if day_m else "02"
+        year_m = re.search(r"\b20\d{2}\b", s)
+        year = year_m.group(0) if year_m else "2024"
+        tme = TIME_RE.search(s)
+        if tme:
+            hh, mm, ss = _hms_from_text(tme.group(0))
+            hms = f"{hh:02d}:{mm:02d}:{ss:02d}"
+        else:
+            hms = "00:00:00"
+        return f"{dow} {mon} {day} {year} {hms} GMT+0700 {tz_label}"
+
     if not dt.tzinfo:
         dt = dt.replace(tzinfo=timezone(timedelta(hours=7)))
-    dow = dt.strftime("%a"); mon = dt.strftime("%b"); day = dt.strftime("%d")
-    y = dt.strftime("%Y"); hms = dt.strftime("%H:%M:%S")
-    off = dt.utcoffset().total_seconds(); sign = "+" if off>=0 else "-"
-    off = abs(int(off)); hh_off = off//3600; mm_off=(off%3600)//60
-    return f"{dow} {mon} {day} {y} {hms} GMT{sign}{hh_off:02d}{mm_off:02d} (Waktu Indochina)"
+
+    off = dt.utcoffset() or timedelta(hours=7)
+    total = int(off.total_seconds())
+    sign = "+" if total >= 0 else "-"
+    total = abs(total)
+    oh, om = total // 3600, (total % 3600) // 60
+    offset_str = f"GMT{sign}{oh:02d}{om:02d}"
+    return f"{dt.strftime('%a %b %d %Y %H:%M:%S')} {offset_str} {tz_label}"
 
 # ========= Extract fields =========
 def _extract_fields(full_text: str) -> Dict[str, Any]:
     fields: Dict[str, Any] = {}
-    lines = full_text.splitlines()
+    lines = [ln for ln in full_text.splitlines() if ln.strip()]
 
     for i, raw_ln in enumerate(lines):
-        if not raw_ln.strip(): continue
         ln = _fix_chars(raw_ln); ln_up = ln.upper()
 
         # No Polisi
@@ -185,6 +328,8 @@ def _extract_fields(full_text: str) -> Dict[str, Any]:
         # Nilai Mutu
         if MUTU_LBL.search(ln_up):
             m = GRADE_RE.search(ln_up)
+            if not m and i+1 < len(lines):  # coba gabung baris bawah
+                m = GRADE_RE.search((ln_up + " " + lines[i+1].upper()))
             if m:
                 fields["grade_letter"] = m.group(1).upper()
                 fields["grade_code"]   = m.group(2).upper().replace("O","0")
@@ -193,38 +338,45 @@ def _extract_fields(full_text: str) -> Dict[str, Any]:
 
         # No SPTA
         if SPTA_LBL.search(ln_up):
-            part = ln_up.split(":",1)[1] if ":" in ln_up else ln_up
-            part = part.replace("O","0")
+            part = _value_after_colon(lines, i).upper().replace("O","0")
             m = re.search(r"\b\d{6,}\b", part)
+            if not m and i+1 < len(lines):
+                m = re.search(r"\b\d{6,}\b", (part + " " + lines[i+1]).upper())
             if m: fields["spta"] = m.group(0)
             continue
 
         # Nama Blok
         if NBLOK_LBL.search(ln_up):
-            part = ln.split(":",1)[1] if ":" in ln else ln
-            fields["block_name"] = _clean_block_name(part)
+            part = _value_after_colon(lines, i)
+            cleaned = _clean_block_name(part)
+            if cleaned == "-" or len(cleaned) <= 7:
+                fb = NBLOK_SPAN_RE.search("\n".join(lines))
+                if fb:
+                    alt = _clean_block_name(fb.group(1))
+                    if alt and alt != "-":
+                        cleaned = alt
+            fields["block_name"] = cleaned
             continue
 
         # Kode Blok
         if KBLOK_LBL.search(ln_up):
-            part = ln.split(":",1)[1] if ":" in ln else ln
+            part = _value_after_colon(lines, i)
             fields["block_code"] = _parse_block_code(part, "\n".join(lines))
             continue
 
         # Timestamp
-        if DOW_RE.search(ln):
+        if DOW_RE.search(ln) or GMT_RE.search(ln) or WAKTU_RE.search(ln) or TIME_RE.search(ln):
             fields["timestamp_raw"] = _canon_timestamp(ln)
             continue
 
-    # global fallback: when license_plate is still empty, scan entire block
+    # global fallback
     if not fields.get("license_plate"):
         cand = _parse_plate("\n".join(lines).upper())
         if cand: fields["license_plate"] = cand
 
-    # timestamp fallback: get from last line containing day name
     if not fields.get("timestamp_raw"):
         for ln in reversed(lines):
-            if DOW_RE.search(ln):
+            if DOW_RE.search(ln) or GMT_RE.search(ln) or WAKTU_RE.search(ln) or TIME_RE.search(ln):
                 fields["timestamp_raw"] = _canon_timestamp(ln)
                 break
 
