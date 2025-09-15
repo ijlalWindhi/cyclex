@@ -23,11 +23,14 @@ spec:
           command:
             - "/bin/sh"
             - "-lc"
-            - "echo \"10.192.41.11    minio.jesica.id\" >> /etc/hosts"
             - "uvicorn app.main:app --host 0.0.0.0 --port 8000"
           envFrom:
             - configMapRef:
                 name: be-cyclex-env
+      hostAliases:
+        - ip: "103.147.3.195"
+          hostnames:
+            - "minio.jesica.id"
       affinity:
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -72,11 +75,14 @@ spec:
           command:
             - "/bin/sh"
             - "-lc"
-            - "echo \"10.192.41.11    minio.jesica.id\" >> /etc/hosts"
             - "celery -A app.tasks.ocr_tasks.celery_app worker -Q ocr --loglevel=INFO"
           envFrom:
             - configMapRef:
                 name: be-cyclex-env
+      hostAliases:
+        - ip: "103.147.3.195"
+          hostnames:
+            - "minio.jesica.id"
       affinity:
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
