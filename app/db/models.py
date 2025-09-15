@@ -87,3 +87,20 @@ class UserOTP(Base):
     fail_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
     user: Mapped["User"] = relationship(back_populates="otps")
+
+
+class Report(Base):
+    __tablename__ = "reports"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    bucket = Column(String(100), nullable=False)
+    object_name = Column(String(255), nullable=False, unique=True)
+    filename = Column(String(255), nullable=False)
+    content_type = Column(String(100), nullable=True)
+    size = Column(Integer, nullable=True)
+    grade = Column(String(10), nullable=True, index=True)
+    pol : Mapped[str] = mapped_column(String(255), nullable=False)
+    brix : Mapped[str] = mapped_column(String(255), nullable=False)
+    sugar_yield : Mapped[str] = mapped_column(String(255), nullable=False)
+    maturity : Mapped[str] = mapped_column(String(255), nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
