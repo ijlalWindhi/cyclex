@@ -16,7 +16,7 @@ class File(Base):
     checksum = Column(String(128), nullable=True)
     width = Column(Integer, nullable=True)
     height = Column(Integer, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.now)
 
     jobs = relationship("OcrJob", back_populates="file", cascade="all, delete-orphan")
     documents = relationship("Document", back_populates="file", cascade="all, delete-orphan")
@@ -50,7 +50,7 @@ class Document(Base):
     file_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("files.id"), nullable=False)
     text = Column(Text, nullable=False)
     meta = Column("metadata", JSON, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.now)
 
     file = relationship("File", back_populates="documents")
 
@@ -64,8 +64,8 @@ class User(Base):
     role: Mapped[str] = mapped_column(String(16), default="user")  # 'admin' | 'user'
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     is_verified: Mapped[bool] = mapped_column(Boolean, default=False)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
 
     otps: Mapped[list["UserOTP"]] = relationship(
         back_populates="user", cascade="all, delete-orphan"
@@ -103,4 +103,4 @@ class Report(Base):
     brix : Mapped[str] = mapped_column(String(255), nullable=False)
     sugar_yield : Mapped[str] = mapped_column(String(255), nullable=False)
     maturity : Mapped[str] = mapped_column(String(255), nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.now)
