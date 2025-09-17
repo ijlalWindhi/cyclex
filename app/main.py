@@ -3,12 +3,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import get_settings
 from app.db.session import init_db
 from app.api.routes import auth, user, upload, file_management, report
-import logging
-from app.services.storage import test_minio_connection, debug_endpoint, test_simple_connection
+from app.services.storage import test_minio_connection
+from app.utils.logger import setup_logging, get_logger
 
 settings = get_settings()
+logger = get_logger(__name__)
 API_V1_PREFIX = "/api/v1"
 
+setup_logging()
 app = FastAPI(title="CycleX Gen-AI SGN", version="0.1.0")
 
 app.add_middleware(
@@ -23,12 +25,11 @@ app.add_middleware(
 def on_startup():
     try:
         init_db()
-        logging.info("Database connected successfully.")
+        logger.info("Database connected successfully.")
         test_minio_connection()
-        debug_endpoint()
-        test_simple_connection()
+        logger.info("MinIO connected successfully.")
     except Exception as e:
-        logging.exception("init_db failed; API will still start. Please fix DB connectivity.")
+        logger.exception(f"init_db failed; API will still start. Please fix DB connectivity. Error: {e}")
 
 app.include_router(upload.router, prefix=API_V1_PREFIX)
 app.include_router(file_management.router, prefix=API_V1_PREFIX)
