@@ -16,11 +16,11 @@ async def me(user: User = Depends(get_current_user)):
     try:
         return JSONResponse(
             status_code=200,
-            content={
+            content=jsonable_encoder({
                 "success": True,
                 "data": UserOut.from_orm(user).dict(),
                 "message": "User data retrieved successfully"
-            }
+            })
         )
     except Exception as e:
         print(e)
