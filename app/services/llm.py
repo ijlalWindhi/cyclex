@@ -32,6 +32,8 @@ def _make_llm() -> Optional[ChatOpenAI]:
         },
         temperature=0.2,
         timeout=30.0,
+        max_retries=1,
+        max_tokens=160,
     )
     return llm
 
