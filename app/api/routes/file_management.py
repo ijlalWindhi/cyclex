@@ -251,7 +251,7 @@ def list_files(
                 quality_grade=job_obj.quality_grade if job_obj else None,
                 timestamp=formatted_timestamp,
                 status=job_obj.status if job_obj else "no_job",
-                id=file_obj.id,
+                id=file_obj.id if file_obj else None,
                 file_size=format_size(file_obj.size),
                 file_url=file_url,
                 job_id=job_obj.id if job_obj else None
@@ -264,7 +264,7 @@ def list_files(
             content=jsonable_encoder({
                 "success": True,
                 "data": {
-                    "files": [file.dict() for file in files_data],
+                    "files": [file.model_dump(exclude_none=True) for file in files_data],
                     "pagination": {
                         "page": page,
                         "page_size": page_size,
