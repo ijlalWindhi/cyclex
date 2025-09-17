@@ -1,83 +1,67 @@
+from __future__ import annotations
+
 import math
-from typing import Optional
-from fastapi import APIRouter, Query
+from typing import Optional, Dict, List, Tuple
+from fastapi import APIRouter, Query, UploadFile, File
 from fastapi.responses import JSONResponse
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy import or_
+
 from app.core.config import get_settings
-from datetime import datetime
 from app.db.session import SessionLocal
 from app.db import models
 from app.services.storage import presigned_get
-from app.schemas.schemas import FileListResponse
+from app.services.vectorstore import search_image_from_bytes, _embed_image_from_bytes
+from app.services.llm import explain_grade
+from app.utils.http import ok_response, error_response
+from app.utils.format import (
+    parse_timestamp_info,
+    format_timestamp_for_display,
+    format_size,
+)
 
 settings = get_settings()
 router = APIRouter(prefix="/report", tags=["report"])
 
-def parse_timestamp_info(timestamp_str: str) -> Optional[datetime]:
-    """
-    Parse timestamp_info string to extract date components.
-    Expected format from OCR: "Aug 02 2024 05:40:00"
-    Returns datetime object or None if parsing fails
-    """
-    if not timestamp_str:
-        return None
-    
-    try:
-        cleaned_str = re.sub(r'\s+', ' ', timestamp_str.strip())
-        pattern = r'([A-Za-z]{3})\s+(\d{1,2})\s+(\d{4})\s+(\d{1,2}):(\d{1,2}):(\d{1,2})'
-        match = re.search(pattern, cleaned_str)
-        
-        if match:
-            month_str, day, year, hour, minute, second = match.groups()
+SOP_TABLE = [
+    {"label": "Pol % (Sukrosa)", "A": "≥ 12%",            "B": "10 – 12%",                       "C": "< 10%"},
+    {"label": "Brix %",           "A": "≥ 18%",            "B": "16 – 18%",                       "C": "< 16%"},
+    {"label": "Rendemen Gula",    "A": "≥ 9%",             "B": "7 – 9%",                         "C": "< 7%"},
+    {"label": "Serat",            "A": "12 – 14% (ideal)", "B": "14 – 16%",                       "C": "> 16%"},
+    {"label": "Kesegaran",        "A": "Digiling ≤ 24 jam setelah panen",
+                                   "B": "24 – 48 jam setelah panen",                               "C": "> 48 jam (layu/fermentasi)"},
+    {"label": "Kebersihan",       "A": "Bersih, tanpa daun & tanah",
+                                   "B": "Ada sedikit daun & tanah",                                "C": "Banyak kotoran (tanah, akar, daun)"},
+    {"label": "Kematangan",       "A": "Panen optimal (10–12 bulan)",
+                                   "B": "Sedikit muda/tua",                                        "C": "Terlalu muda / terlalu tua"},
+    {"label": "Batang",           "A": "Besar, padat, berisi", "B": "Sedang",                      "C": "Kecil, kurus"},
+]
 
-            month_map = {
-                'Jan': 1, 'Feb': 2, 'Mar': 3, 'Apr': 4, 'May': 5, 'Jun': 6,
-                'Jul': 7, 'Aug': 8, 'Sep': 9, 'Oct': 10, 'Nov': 11, 'Dec': 12
-            }
-            
-            month = month_map.get(month_str[:3].capitalize())
-            if month:
-                return datetime(
-                    year=int(year),
-                    month=month,
-                    day=int(day),
-                    hour=int(hour),
-                    minute=int(minute),
-                    second=int(second)
-                )
-    except (ValueError, AttributeError):
-        pass
-    
-    return None
+GRADE_LABELS = {
+    "A": {"label": "Grade A", "meaning": "Bagus"},
+    "B": {"label": "Grade B", "meaning": "Sedang"},
+    "C": {"label": "Grade C", "meaning": "Rendah"},
+}
 
-def format_timestamp_for_display(timestamp_str: str) -> Optional[str]:
-    """
-    Format timestamp_info for display as DD-MM-YYYY HH:MM
-    """
-    parsed_dt = parse_timestamp_info(timestamp_str)
-    if parsed_dt:
-        return parsed_dt.strftime("%d-%m-%Y %H:%M")
-    return timestamp_str
+def _criteria_for(letter: str):
+    letter = letter if letter in ("A", "B", "C") else "C"
+    return [{"label": r["label"], "value": r[letter]} for r in SOP_TABLE]
 
-def format_size(size_in_bytes: int) -> str:
-    """
-    Convert size in bytes to a human-readable format.
-    """
-    if size_in_bytes < 1024:
-        return f"{size_in_bytes} B"
-    
-    size_kb = size_in_bytes / 1024
-    if size_kb < 1024:
-        return f"{size_kb:.1f} KB"
-    
-    size_mb = size_kb / 1024
-    if size_mb < 1024:
-        return f"{size_mb:.1f} MB"
-    
-    size_gb = size_mb / 1024
-    return f"{size_gb:.1f} GB"
-
+def _aggregate_grade(hits: List[dict]) -> Tuple[str, float, Dict[str, float]]:
+    by_grade: Dict[str, float] = {}
+    total = 0.0
+    for h in hits:
+        g = (h.get("payload", {}) or {}).get("grade")
+        s = float(h.get("score") or 0.0)
+        if not g:
+            continue
+        by_grade[g] = by_grade.get(g, 0.0) + s
+        total += s
+    if not by_grade:
+        return "", 0.0, {}
+    letter = max(by_grade.items(), key=lambda x: x[1])[0]
+    confidence = (by_grade[letter] / total) if total > 0 else 0.0
+    return letter, float(confidence), by_grade
 
 @router.get("/list")
 def list_reports(
@@ -170,3 +154,74 @@ def list_reports(
         )
     finally:
         db.close()
+
+@router.post("/classify-sugarcane")
+async def classify_sugarcane(
+    file: UploadFile = File(..., description="Image file to classify (image/*)"),
+):
+    top_k = 5
+    require_min_score = 0.90
+
+    if not file.content_type or not file.content_type.startswith(("image/",)):
+        return error_response("invalid_file", "Please upload image (image/*).", status_code=400)
+    b = await file.read()
+
+    # 1) Embed local (sanity check)
+    vec = _embed_image_from_bytes(b)
+    if vec.shape != (512,):
+        return error_response("embedder_error", f"Embedder returned dimensions {vec.shape}, please ensure CLIP 512-dim.", status_code=500)
+
+    # 2) Search image->image
+    hits = search_image_from_bytes(b, top_k=top_k)
+    if not hits:
+        return error_response("no_neighbors", "No neighbors found in vector store.", status_code=404)
+
+    # 3) Grade Prediction = majority vote weighted by similarity score
+    letter, confidence, by_grade = _aggregate_grade(hits)
+    if not letter:
+        return error_response("no_grade", "Payload 'grade' not found in stored vectors.", status_code=500)
+
+    # 4) Confidence rule
+    top1_score = float(hits[0]["score"])
+    is_confident = (top1_score >= require_min_score)
+
+    # 5) Criteria
+    criteria = _criteria_for(letter)
+
+    # 6) LLM Explanation via OpenRouter (LangChain)
+    explanation = await explain_grade(letter, hits)
+
+    # 7) Label
+    meta = GRADE_LABELS.get(letter, {"label": f"Grade {letter}", "meaning": ""})
+
+    # 8) Response
+    data = {
+        "grade": {
+            "letter": letter,
+            "label": meta["label"],
+            "meaning": meta["meaning"],
+            "confidence": round(confidence, 4),
+            "top1_score": round(top1_score, 4),
+            "is_confident": bool(is_confident),
+        },
+        "criteria": criteria,
+        "sop_table": {
+            "columns": ["Kriteria", "Grade A (Bagus)", "Grade B (Sedang)", "Grade C (Rendah)"],
+            "rows": [{"Kriteria": r["label"], "A": r["A"], "B": r["B"], "C": r["C"]} for r in SOP_TABLE],
+        },
+        "neighbors": [
+            {
+                "score": round(h["score"], 4),
+                "file_id": (h["payload"] or {}).get("file_id"),
+                "grade": (h["payload"] or {}).get("grade"),
+                "block_name": (h["payload"] or {}).get("block_name"),
+                "license_plate": (h["payload"] or {}).get("license_plate"),
+                "object_name": (h["payload"] or {}).get("object_name"),
+                "bucket": (h["payload"] or {}).get("bucket"),
+            }
+            for h in hits
+        ],
+        "scores_by_grade": {k: round(v, 4) for k, v in by_grade.items()},
+        "llm_explanation": explanation,
+    }
+    return ok_response(data=data, message="Image classified successfully.")
