@@ -6,8 +6,6 @@ from uuid import uuid4
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Query, UploadFile, File
-from fastapi.responses import JSONResponse
-from fastapi.encoders import jsonable_encoder
 from sqlalchemy import or_
 
 from app.core.config import get_settings
@@ -72,9 +70,8 @@ def list_reports(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=10, ge=1, le=100),
     search: Optional[str] = Query(default=None),
-    quality_grade_filter: Optional[str] = Query(default=None),
     date: Optional[str] = Query(default=None, description="Date filter (YYYY-MM-DD)"),
-    grades: Optional[List[str]] = Query(default=None, description="Multi-select grade, e.g. A,B,C"),
+    grades: Optional[List[str]] = Query(default=None, description="['A','B','C']"),
     pol_filters: Optional[List[str]] = Query(default=None, description="['<10%','10-12%','≥12%']"),
     brix_filters: Optional[List[str]] = Query(default=None, description="['<16%','16-18%','≥18%']"),
     sugar_yield_filters: Optional[List[str]] = Query(default=None, description="['<7%','7-9%','≥9%']"),
@@ -90,8 +87,6 @@ def list_reports(
 
         # ----- Grade filter -----
         grade_set = set()
-        if quality_grade_filter:
-            grade_set.add(quality_grade_filter)
         if grades:
             grade_set.update([g.strip().upper() for g in grades if g])
         if grade_set:
@@ -110,23 +105,25 @@ def list_reports(
 
         # Helper normalizer
         def _norm(s: str) -> str:
-            return (s or "").lower().replace(" ", "").replace("–", "-").replace("%", "")
-
-        # Helper apply LIKE list
-        def _apply_like(field, patterns: List[str]):
-            return or_(*[field.ilike(p) for p in patterns])
+            return (s or "").lower().replace(" ", "").replace("–", "-").replace("%", "").replace("≥", ">=").replace("≤", "<=")
 
         # ----- Pol % (Sukrosa) -----
         if pol_filters:
             pol_conds = []
             for f in pol_filters:
                 k = _norm(f)
-                if k in {"<10", "lt10", "lt10%"}:
-                    pol_conds.append(_apply_like(models.Report.pol, ["%< 10%"]))
-                elif k in {"10-12", "10-12%"}:
-                    pol_conds.append(_apply_like(models.Report.pol, ["%10 – 12%", "%10-12%"]))
-                elif k in {"≥12", ">=12", "gte12", "gte12%"}:
-                    pol_conds.append(_apply_like(models.Report.pol, ["%≥ 12%", "%>= 12%"]))
+                if k in {"<10", "lt10", "kurangdari10"}:
+                    pol_conds.append(models.Report.pol.ilike("%< 10%"))
+                elif k in {"10-12", "10sampai12", "10hingga12"}:
+                    pol_conds.append(or_(
+                        models.Report.pol.ilike("%10 – 12%"),
+                        models.Report.pol.ilike("%10-12%")
+                    ))
+                elif k in {">=12", "12keatas", "lebihbesarsamadengan12"}:
+                    pol_conds.append(or_(
+                        models.Report.pol.ilike("%≥ 12%"),
+                        models.Report.pol.ilike("%>= 12%")
+                    ))
             if pol_conds:
                 query = query.filter(or_(*pol_conds))
 
@@ -135,12 +132,18 @@ def list_reports(
             brix_conds = []
             for f in brix_filters:
                 k = _norm(f)
-                if k in {"<16", "lt16", "lt16%"}:
-                    brix_conds.append(_apply_like(models.Report.brix, ["%< 16%"]))
-                elif k in {"16-18", "16-18%"}:
-                    brix_conds.append(_apply_like(models.Report.brix, ["%16 – 18%", "%16-18%"]))
-                elif k in {"≥18", ">=18", "gte18", "gte18%"}:
-                    brix_conds.append(_apply_like(models.Report.brix, ["%≥ 18%", "%>= 18%"]))
+                if k in {"<16", "lt16", "kurangdari16"}:
+                    brix_conds.append(models.Report.brix.ilike("%< 16%"))
+                elif k in {"16-18", "16sampai18", "16hingga18"}:
+                    brix_conds.append(or_(
+                        models.Report.brix.ilike("%16 – 18%"),
+                        models.Report.brix.ilike("%16-18%")
+                    ))
+                elif k in {">=18", "18keatas", "lebihbesarsamadengan18"}:
+                    brix_conds.append(or_(
+                        models.Report.brix.ilike("%≥ 18%"),
+                        models.Report.brix.ilike("%>= 18%")
+                    ))
             if brix_conds:
                 query = query.filter(or_(*brix_conds))
 
@@ -149,12 +152,18 @@ def list_reports(
             sy_conds = []
             for f in sugar_yield_filters:
                 k = _norm(f)
-                if k in {"<7", "lt7", "lt7%"}:
-                    sy_conds.append(_apply_like(models.Report.sugar_yield, ["%< 7%"]))
-                elif k in {"7-9", "7-9%"}:
-                    sy_conds.append(_apply_like(models.Report.sugar_yield, ["%7 – 9%", "%7-9%"]))
-                elif k in {"≥9", ">=9", "gte9", "gte9%"}:
-                    sy_conds.append(_apply_like(models.Report.sugar_yield, ["%≥ 9%", "%>= 9%"]))
+                if k in {"<7", "lt7", "kurangdari7"}:
+                    sy_conds.append(models.Report.sugar_yield.ilike("%< 7%"))
+                elif k in {"7-9", "7sampai9", "7hingga9"}:
+                    sy_conds.append(or_(
+                        models.Report.sugar_yield.ilike("%7 – 9%"),
+                        models.Report.sugar_yield.ilike("%7-9%")
+                    ))
+                elif k in {">=9", "9keatas", "lebihbesarsamadengan9"}:
+                    sy_conds.append(or_(
+                        models.Report.sugar_yield.ilike("%≥ 9%"),
+                        models.Report.sugar_yield.ilike("%>= 9%")
+                    ))
             if sy_conds:
                 query = query.filter(or_(*sy_conds))
 
@@ -162,13 +171,17 @@ def list_reports(
         if maturity_filters:
             mat_conds = []
             for f in maturity_filters:
-                k = _norm(f)
-                if k in {"optimal"}:
-                    mat_conds.append(_apply_like(models.Report.maturity, ["%Panen optimal%"]))
-                elif k in {"sedikitmuda", "sedikittua"}:
-                    mat_conds.append(_apply_like(models.Report.maturity, ["%Sedikit%"]))
-                elif k in {"terlalumuda", "terlalutua"}:
-                    mat_conds.append(_apply_like(models.Report.maturity, ["%Terlalu%"]))
+                k = _norm(f.lower())
+                if k in {"optimal", "panenoptimal"}:
+                    mat_conds.append(models.Report.maturity.ilike("%Panen optimal%"))
+                elif k in {"sedikitmuda"}:
+                    mat_conds.append(models.Report.maturity.ilike("%Sedikit muda%"))
+                elif k in {"sedikittua"}:
+                    mat_conds.append(models.Report.maturity.ilike("%Sedikit%tua%"))
+                elif k in {"terlalumuda"}:
+                    mat_conds.append(models.Report.maturity.ilike("%Terlalu muda%"))
+                elif k in {"terlalutua"}:
+                    mat_conds.append(models.Report.maturity.ilike("%Terlalu%tua%"))
             if mat_conds:
                 query = query.filter(or_(*mat_conds))
 
