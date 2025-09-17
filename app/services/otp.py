@@ -13,7 +13,7 @@ def _gen_otp(n: int) -> str:
     return "".join(secrets.choice("0123456789") for _ in range(n))
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(timezone(timedelta(hours=7)))
 
 async def create_and_send_otp(db: AsyncSession, user: User, purpose: str = "login") -> UserOTP:
     now = _utcnow()

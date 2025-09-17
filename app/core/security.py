@@ -15,7 +15,7 @@ def verify_password(raw: str, hashed: str) -> bool:
     return pwd_ctx.verify(raw, hashed)
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(timezone(timedelta(hours=7)))
 
 def _sub_to_str(sub: Union[str, uuid.UUID]) -> str:
     if isinstance(sub, uuid.UUID):

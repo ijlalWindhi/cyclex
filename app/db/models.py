@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, Integer, DateTime, Text, JSON, ForeignKey, Boolean, TIMESTAMP, func
+from sqlalchemy import Column, String, Integer, Text, JSON, ForeignKey, Boolean, TIMESTAMP, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship, Mapped, mapped_column
 import uuid
@@ -16,7 +16,7 @@ class File(Base):
     checksum = Column(String(128), nullable=True)
     width = Column(Integer, nullable=True)
     height = Column(Integer, nullable=True)
-    created_at = Column(DateTime, default=datetime.now)
+    created_at = Column(TIMESTAMP(timezone=True), server_default=func.now(), nullable=False)
 
     jobs = relationship("OcrJob", back_populates="file", cascade="all, delete-orphan")
     documents = relationship("Document", back_populates="file", cascade="all, delete-orphan")
@@ -29,8 +29,8 @@ class OcrJob(Base):
     engine = Column(String(32), default="tesseract")
     lang = Column(String(32), default="eng+ind")
     error = Column(Text, nullable=True)
-    started_at = Column(DateTime, nullable=True)
-    finished_at = Column(DateTime, nullable=True)
+    started_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    finished_at = Column(TIMESTAMP(timezone=True), nullable=True)
     raw_text = Column(Text, nullable=True)
     fields = Column(JSON, nullable=True)
     license_plate = Column(String(20), nullable=True, index=True)
@@ -50,7 +50,7 @@ class Document(Base):
     file_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("files.id"), nullable=False)
     text = Column(Text, nullable=False)
     meta = Column("metadata", JSON, nullable=True)
-    created_at = Column(DateTime, default=datetime.now)
+    created_at = Column(TIMESTAMP(timezone=True), server_default=func.now(), nullable=False)
 
     file = relationship("File", back_populates="documents")
 
@@ -64,8 +64,8 @@ class User(Base):
     role: Mapped[str] = mapped_column(String(16), default="user")  # 'admin' | 'user'
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     is_verified: Mapped[bool] = mapped_column(Boolean, default=False)
-    created_at = Column(DateTime, default=datetime.now)
-    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+    created_at = Column(TIMESTAMP(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(TIMESTAMP(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
     otps: Mapped[list["UserOTP"]] = relationship(
         back_populates="user", cascade="all, delete-orphan"
@@ -103,4 +103,4 @@ class Report(Base):
     brix : Mapped[str] = mapped_column(String(255), nullable=False)
     sugar_yield : Mapped[str] = mapped_column(String(255), nullable=False)
     maturity : Mapped[str] = mapped_column(String(255), nullable=False)
-    created_at = Column(DateTime, default=datetime.now)
+    created_at = Column(TIMESTAMP(timezone=True), server_default=func.now(), nullable=False)
