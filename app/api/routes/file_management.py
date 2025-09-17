@@ -3,8 +3,6 @@ from typing import Optional
 import re
 from datetime import datetime
 from fastapi import APIRouter, Query
-from fastapi.responses import JSONResponse
-from fastapi.encoders import jsonable_encoder
 from sqlalchemy import or_
 
 from app.core.config import get_settings
