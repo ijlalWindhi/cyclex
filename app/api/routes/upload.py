@@ -1,16 +1,16 @@
 from fastapi import APIRouter, UploadFile, File
-from fastapi.responses import JSONResponse
-from fastapi.encoders import jsonable_encoder
 from uuid import uuid4
+
 from app.core.config import get_settings
-from app.schemas.schemas import UploadResponse, JobStatus, SearchRequest, ClassifyResponse, ClassifyNeighbor, FileListResponse, FileDetailResponse
+from app.schemas.schemas import UploadResponse, JobStatus
 from app.db.session import SessionLocal
 from app.db import models
+from app.utils.logger import get_logger
 from app.services.storage import upload_bytes
-from app.tasks.ocr_tasks import process_job, celery_app
-from app.services.vectorstore import search_text, search_image_vector
-from app.services.image_features import compute_features
+from app.tasks.ocr_tasks import process_job
+from app.utils.http import ok_response, error_response
 
+logger = get_logger(__name__)
 settings = get_settings()
 router = APIRouter(prefix="/ocr", tags=["ocr"])
 
@@ -20,17 +20,7 @@ async def upload_image(file: UploadFile = File(...)):
     try:
         content = await file.read()
         if not content:
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "success": False,
-                    "message": "Uploaded file is empty",
-                    "error": {
-                        "code": "EMPTY_FILE",
-                        "message": "Uploaded file is empty"
-                    }
-                }
-            )
+            return error_response("EMPTY_FILE", "Uploaded file is empty", status_code=400)
         
         object_name = f"knowledge/{uuid4()}_{file.filename}"
         
@@ -68,33 +58,21 @@ async def upload_image(file: UploadFile = File(...)):
             bucket=settings.minio_bucket
         )
         
-        return JSONResponse(
-            status_code=201,
-            content={
-                "success": True,
-                "data": {
-                    **upload_response.dict(),
-                    "file_id": str(file_id),
-                    "job_id": str(job_id),
-                },
-                "message": "File uploaded successfully and OCR job queued"
-            }
+        return ok_response(
+            data={
+                **upload_response.dict(),
+                "file_id": str(file_id),
+                "job_id": str(job_id),
+            },
+            message="File uploaded successfully and OCR job queued",
+            status_code=201
         )
         
     except Exception as e:
         db.rollback()
-        print(e)
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": "Failed to upload file",
-                "error": {
-                    "code": "UPLOAD_ERROR",
-                    "message": f"Failed to upload file: {str(e)}"
-                }
-            }
-        )
+        logger.exception("Failed to upload file: %s", e)
+        return error_response("UPLOAD_ERROR", "Failed to upload file", status_code=500)
+        
     finally:
         db.close()
 
@@ -104,17 +82,7 @@ def get_job(job_id: str):
     try:
         job = db.query(models.OcrJob).filter(models.OcrJob.id == job_id).first()
         if not job:
-            return JSONResponse(
-                status_code=404,
-                content={
-                    "success": False,
-                    "message": "Job not found",
-                    "error": {
-                        "code": "JOB_NOT_FOUND",
-                        "message": "Job not found"
-                    }
-                }
-            )
+            return error_response("JOB_NOT_FOUND", "Job not found", status_code=404)
         
         job_status = JobStatus(
             job_id=job.id, 
@@ -129,27 +97,13 @@ def get_job(job_id: str):
             block_code=job.block_code,
             timestamp_info=job.timestamp_info
         )
-        return JSONResponse(
-            status_code=200,
-            content=jsonable_encoder({
-                "success": True,
-                "data": job_status.dict(),
-                "message": "Job status retrieved successfully"
-            })
+        return ok_response(
+            data=job_status,
+            message="Job status retrieved successfully"
         )
     except Exception as e:
-        print(e)
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": "Failed to retrieve job status",
-                "error": {
-                    "code": "JOB_GET_ERROR",
-                    "message": f"Failed to retrieve job status: {str(e)}"
-                }
-            }
-        )
+        logger.exception("Failed to retrieve job status: %s", e)
+        return error_response("JOB_GET_ERROR", "Failed to retrieve job status", status_code=500, description=f"Failed to retrieve job status: {str(e)}")
     finally:
         db.close()
 
@@ -160,45 +114,15 @@ def retry_job(job_id: str):
         job = db.query(models.OcrJob).filter(models.OcrJob.id == job_id).first()
         
         if not job:
-            return JSONResponse(
-                status_code=404,
-                content={
-                    "success": False,
-                    "message": "Job not found",
-                    "error": {
-                        "code": "JOB_NOT_FOUND",
-                        "message": f"Job with ID {job_id} not found"
-                    }
-                }
-            )
+            return error_response("JOB_NOT_FOUND", "Job not found", status_code=404)
 
         if job.status != "error":
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "success": False,
-                    "message": f"Job cannot be retried. Current status: {job.status}",
-                    "error": {
-                        "code": "INVALID_STATUS",
-                        "message": f"Only jobs with 'error' status can be retried. Current status: {job.status}"
-                    }
-                }
-            )
+            return error_response("INVALID_STATUS", f"Only jobs with 'error' status can be retried. Current status: {job.status}", status_code=400)
 
         file = db.query(models.File).filter(models.File.id == job.file_id).first()
         if not file:
-            return JSONResponse(
-                status_code=404,
-                content={
-                    "success": False,
-                    "message": "Associated file not found",
-                    "error": {
-                        "code": "FILE_NOT_FOUND",
-                        "message": f"File with ID {job.file_id} associated with this job not found"
-                    }
-                }
-            )
-        
+            return error_response("FILE_NOT_FOUND", f"File with ID {job.file_id} associated with this job not found", status_code=404)
+
         # Reset job status dan error info untuk retry
         job.status = "queued"
         job.error = None
@@ -219,133 +143,18 @@ def retry_job(job_id: str):
         db.commit()
         process_job.delay(str(job_id))
         
-        return JSONResponse(
-            status_code=200,
-            content={
-                "success": True,
-                "data": {
-                    "job_id": str(job_id),
-                    "status": "queued",
-                    "message": "Job has been queued for retry"
-                },
-                "message": "Job retry initiated successfully"
-            }
+        return ok_response(
+            data={
+                "job_id": str(job_id),
+                "status": "queued",
+                "message": "Job has been queued for retry"
+            },
+            message="Job retry initiated successfully"
         )
         
     except Exception as e:
         db.rollback()
-        print(e)
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": "Failed to retry job",
-                "error": {
-                    "code": "RETRY_ERROR",
-                    "message": f"Failed to retry job: {str(e)}"
-                }
-            }
-        )
+        logger.exception("Failed to initiate job retry: %s", e)
+        return error_response("JOB_RETRY_ERROR", "Failed to initiate job retry", status_code=500, description=f"Failed to initiate job retry: {str(e)}")
     finally:
         db.close()
-
-@router.post("/search")
-def search(req: SearchRequest):
-    try:
-        results = search_text(req.query, req.top_k)
-        return JSONResponse(
-            status_code=200,
-            content={
-                "success": True,
-                "data": {"results": results},
-                "message": "Search completed successfully"
-            }
-        )
-    except Exception as e:
-        print(e)
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": "Failed to perform search",
-                "error": {
-                    "code": "SEARCH_ERROR",
-                    "message": f"Failed to perform search: {str(e)}"
-                }
-            }
-        )
-
-@router.post("/classify")
-async def classify_image(file: UploadFile = File(...), top_k: int = 7):
-    try:
-        content = await file.read()
-        
-        # Validate file content
-        if not content:
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "success": False,
-                    "message": "Uploaded file is empty",
-                    "error": {
-                        "code": "EMPTY_FILE",
-                        "message": "Uploaded file is empty"
-                    }
-                }
-            )
-        
-        # Compute features
-        vec = compute_features(content)
-        hits = search_image_vector(vec, top_k=top_k)
-        
-        if not hits:
-            classify_response = ClassifyResponse(predicted_grade="UNKNOWN", confidence=0.0, neighbors=[])
-            return JSONResponse(
-                status_code=200,
-                content={
-                    "success": True,
-                    "data": classify_response.dict(),
-                    "message": "Classification completed - no matches found"
-                }
-            )
-
-        grades = [h["payload"].get("grade","UNKNOWN") for h in hits if h.get("payload")]
-        votes = {}
-        for i,g in enumerate(grades):
-            votes[g] = votes.get(g, 0) + 1/(i+1)  # bobot rank
-        predicted = max(votes.items(), key=lambda x:x[1])[0]
-        total_w = sum(votes.values())
-        conf = (votes[predicted]/total_w) if total_w>0 else 0.0
-
-        neighbors = [
-            ClassifyNeighbor(
-                score=float(h["score"]),
-                grade=h["payload"].get("grade","-"),
-                license_plate=h["payload"].get("license_plate"),
-                block_name=h["payload"].get("block_name"),
-            ) for h in hits
-        ]
-        
-        classify_response = ClassifyResponse(predicted_grade=predicted, confidence=round(conf,3), neighbors=neighbors)
-        return JSONResponse(
-            status_code=200,
-            content={
-                "success": True,
-                "data": classify_response.dict(),
-                "message": "Classification completed successfully"
-            }
-        )
-        
-    except Exception as e:
-        print(e)
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": "Failed to classify image",
-                "error": {
-                    "code": "CLASSIFICATION_ERROR",
-                    "message": f"Failed to classify image: {str(e)}"
-                }
-            }
-        )
