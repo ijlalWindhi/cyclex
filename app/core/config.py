@@ -63,6 +63,13 @@ class Settings(BaseSettings):
     cors_methods: list[str] = Field(default=["GET","POST","PUT","PATCH","DELETE","OPTIONS"], alias="CORS_METHODS")
     cors_headers: list[str] = Field(default=["Authorization","Content-Type","Accept","X-Requested-With"], alias="CORS_HEADERS")
 
+    # OpenRouter
+    openrouter_api_key: str | None = Field(default=None, alias="OPENROUTER_API_KEY")
+    openrouter_model: str = Field(default="mistralai/mistral-small-24b-instruct:free", alias="OPENROUTER_MODEL")
+    openrouter_base_url: str = Field(default="https://openrouter.ai/api/v1", alias="OPENROUTER_BASE_URL")
+    openrouter_site_url: str = Field(default="http://localhost", alias="OPENROUTER_SITE_URL")
+    openrouter_app_name: str = Field(default="CycleX Gen-AI SGN", alias="OPENROUTER_APP_NAME")
+
     class Config:
         env_file = ".env"
         extra = "ignore"
