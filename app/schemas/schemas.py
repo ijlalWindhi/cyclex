@@ -106,3 +106,31 @@ class TokenPair(BaseModel):
     access_token: str
     refresh_token: str
     token_type: str = "bearer"
+
+class ReportListItem(BaseModel):
+    id: UUID
+    filename: str
+    grade: Optional[str] = None
+    pol: Optional[str] = None
+    brix: Optional[str] = None
+    sugar_yield: Optional[str] = None
+    maturity: Optional[str] = None
+    file_url: Optional[str] = None
+
+class ReportDetailResponse(BaseModel):
+    id: UUID
+    file_name: str
+    file_size: Optional[str] = None
+    file_format: Optional[str] = None
+    file_url: Optional[str] = None
+    grade_letter: Optional[str] = None
+    grade_label: Optional[str] = None
+    grade_meaning: Optional[str] = None
+    pol: Optional[str] = None
+    brix: Optional[str] = None
+    sugar_yield: Optional[str] = None
+    fiber: Optional[str] = None
+    freshness: Optional[str] = None
+    cleanliness: Optional[str] = None
+    maturity: Optional[str] = None
+    sugarcane_stalk: Optional[str] = None
