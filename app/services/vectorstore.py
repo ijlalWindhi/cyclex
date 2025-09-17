@@ -5,9 +5,18 @@ from app.core.config import get_settings
 from fastembed import TextEmbedding
 import uuid, logging
 import numpy as np
+from fastembed import ImageEmbedding
 
 settings = get_settings()
 _text_embedder = TextEmbedding(model_name="BAAI/bge-small-en-v1.5", cache_dir="/tmp/fastembed")
+_img_embedder = None
+if ImageEmbedding is not None:
+    try:
+        _img_embedder = ImageEmbedding(model_name="Qdrant/clip-ViT-B-32-vision", cache_dir="/tmp/fastembed")
+    except Exception as e:
+        logging.warning("FastEmbed Image unavailable, fallback to compute_features: %s", e)
+        _img_embedder = None
+
 
 def get_client() -> QdrantClient:
     return QdrantClient(
@@ -80,3 +89,36 @@ def search_image_vector(vector: np.ndarray, top_k: int = 7):
                             query_vector=vector.astype(float).tolist(),
                             limit=top_k, with_payload=True)
     return [{"score": r.score, "payload": r.payload} for r in results]
+
+def _embed_image_from_bytes(image_bytes: bytes) -> np.ndarray:
+    if _img_embedder is not None:
+        try:
+            from PIL import Image; import io
+            pil = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+            vec = next(_img_embedder.embed([pil]))
+            v = np.asarray(vec, dtype=np.float32)
+            logging.info("IMG EMBED via FastEmbed, shape=%s dtype=%s first3=%s", v.shape, v.dtype, v[:3])
+            return v
+        except Exception as e:
+            logging.warning("FastEmbed Image embedding failed, fallback to compute_features: %s", e)
+
+    from app.services.image_features import compute_features
+    v = compute_features(image_bytes).astype(np.float32)
+    logging.info("IMG EMBED via FALLBACK, shape=%s dtype=%s first3=%s", v.shape, v.dtype, v[:3])
+    return v
+
+def upsert_image_from_bytes(image_bytes: bytes, payload: dict) -> np.ndarray:
+    """
+    Embedding + upsert sekaligus dari bytes gambar.
+    Return vektor agar bisa dipakai downstream (opsional).
+    """
+    vec = _embed_image_from_bytes(image_bytes)
+    upsert_image_vector(vec, payload)
+    return vec
+
+def search_image_from_bytes(image_bytes: bytes, top_k: int = 7):
+    """
+    Convenience untuk pencarian berbasis bytes gambar (mis. saat query upload baru).
+    """
+    vec = _embed_image_from_bytes(image_bytes)
+    return search_image_vector(vec, top_k=top_k)

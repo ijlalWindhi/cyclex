@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 
 from celery import Celery
 from sqlalchemy.orm import Session
@@ -13,8 +13,9 @@ from app.db import models
 from app.services.storage import get_object_bytes
 from app.services.ocr import read_overlay_fields
 from app.services.parser import canonical_text
-from app.services.vectorstore import upsert_text, upsert_image_vector
-from app.services.image_features import compute_features
+from app.services.vectorstore import upsert_text, upsert_image_from_bytes
+from app.services.storage import upload_bytes
+from app.services.image_tuning import tune_for_vision
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
@@ -94,7 +95,7 @@ def process_job(self, job_id: str) -> dict:
         job.status = "processing"
         job.engine = "tesseract"
         job.lang = settings.ocr_lang
-        job.started_at = datetime.utcnow()
+        job.started_at = datetime.now(timezone(timedelta(hours=7)))
         db.commit()
 
         # get file
@@ -142,24 +143,41 @@ def process_job(self, job_id: str) -> dict:
         except Exception as e:
             logger.exception("Failed upsert_text to Qdrant: %s", e)
 
+        tuned_bytes = None
+        tuned_object_name = None
+        tuned_meta = None
+        try:
+            tuned_bytes, tuned_meta = tune_for_vision(img_bytes)
+            tuned_object_name = f"tunning/{file.object_name}"
+            if tuned_object_name.count("tunning/") > 1:
+                tuned_object_name = tuned_object_name.replace("tunning/tunning/", "tunning/", 1)
+            upload_bytes(bucket, tuned_object_name, tuned_bytes, content_type="image/jpeg")
+        except Exception as e:
+            logger.exception("Tuning image failed: %s", e)
+
+        # Vector image (gunakan gambar hasil tuning jika ada)
         try:
             if individual_fields['quality_grade_letter'] or fields.get("grade_letter"):
-                vec = compute_features(img_bytes)
-                upsert_image_vector(
-                    vec,
-                    {
-                        "file_id": str(file.id),
-                        "grade": individual_fields['quality_grade_letter'] or fields.get("grade_letter"),
-                        "license_plate": individual_fields['license_plate'],
-                        "block_name": individual_fields['block_name'],
-                    },
-                )
+                # Pakai tuned image untuk embedding bila tersedia; fallback ke original
+                source_bytes = tuned_bytes if tuned_bytes else img_bytes
+                payload = {
+                    "file_id": str(file.id),
+                    "grade": individual_fields['quality_grade_letter'] or fields.get("grade_letter"),
+                    "license_plate": individual_fields['license_plate'],
+                    "block_name": individual_fields['block_name'],
+                    "bucket": bucket,
+                    "object_name": file.object_name,
+                    "tuned_object_name": tuned_object_name or "",
+                    "tuning": tuned_meta or {},
+                }
+                vec = upsert_image_from_bytes(source_bytes, payload)
+                logger.info("Qdrant image vector inserted, shape=%s", getattr(vec, "shape", None))
         except Exception as e:
             logger.exception("Failed upsert_image_vector to Qdrant: %s", e)
 
         # selesai
         job.status = "done"
-        job.finished_at = datetime.utcnow()
+        job.finished_at = datetime.now(timezone(timedelta(hours=7)))
         db.commit()
 
         return {"job_id": job_id, "status": "done", "fields": fields}
@@ -171,7 +189,7 @@ def process_job(self, job_id: str) -> dict:
             if job:
                 job.status = "error"
                 job.error = str(e)
-                job.finished_at = datetime.utcnow()
+                job.finished_at = datetime.now(timezone(timedelta(hours=7)))
                 db.commit()
         finally:
             raise
