@@ -1,83 +1,27 @@
+import math
+from typing import Optional
+import re
+from datetime import datetime
 from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy import or_
-from typing import Optional
-import math
-import re
-from datetime import datetime
+
 from app.core.config import get_settings
-from app.schemas.schemas import FileListResponse, FileDetailResponse
 from app.db.session import SessionLocal
 from app.db import models
+from app.schemas.schemas import FileListResponse, FileDetailResponse
 from app.services.storage import presigned_get
+from app.utils.logger import get_logger
+from app.utils.http import ok_response, error_response
+from app.utils.format import (
+    format_timestamp_for_display,
+    format_size,
+)
 
+logger = get_logger(__name__)
 settings = get_settings()
 router = APIRouter(prefix="/file-management", tags=["file management"])
-
-def parse_timestamp_info(timestamp_str: str) -> Optional[datetime]:
-    """
-    Parse timestamp_info string to extract date components.
-    Expected format from OCR: "Aug 02 2024 05:40:00"
-    Returns datetime object or None if parsing fails
-    """
-    if not timestamp_str:
-        return None
-    
-    try:
-        cleaned_str = re.sub(r'\s+', ' ', timestamp_str.strip())
-        pattern = r'([A-Za-z]{3})\s+(\d{1,2})\s+(\d{4})\s+(\d{1,2}):(\d{1,2}):(\d{1,2})'
-        match = re.search(pattern, cleaned_str)
-        
-        if match:
-            month_str, day, year, hour, minute, second = match.groups()
-
-            month_map = {
-                'Jan': 1, 'Feb': 2, 'Mar': 3, 'Apr': 4, 'May': 5, 'Jun': 6,
-                'Jul': 7, 'Aug': 8, 'Sep': 9, 'Oct': 10, 'Nov': 11, 'Dec': 12
-            }
-            
-            month = month_map.get(month_str[:3].capitalize())
-            if month:
-                return datetime(
-                    year=int(year),
-                    month=month,
-                    day=int(day),
-                    hour=int(hour),
-                    minute=int(minute),
-                    second=int(second)
-                )
-    except (ValueError, AttributeError):
-        pass
-    
-    return None
-
-def format_timestamp_for_display(timestamp_str: str) -> Optional[str]:
-    """
-    Format timestamp_info for display as DD-MM-YYYY HH:MM
-    """
-    parsed_dt = parse_timestamp_info(timestamp_str)
-    if parsed_dt:
-        return parsed_dt.strftime("%d-%m-%Y %H:%M")
-    return timestamp_str
-
-def format_size(size_in_bytes: int) -> str:
-    """
-    Convert size in bytes to a human-readable format.
-    """
-    if size_in_bytes < 1024:
-        return f"{size_in_bytes} B"
-    
-    size_kb = size_in_bytes / 1024
-    if size_kb < 1024:
-        return f"{size_kb:.1f} KB"
-    
-    size_mb = size_kb / 1024
-    if size_mb < 1024:
-        return f"{size_mb:.1f} MB"
-    
-    size_gb = size_mb / 1024
-    return f"{size_gb:.1f} GB"
 
 @router.get("/files/{file_id}")
 def get_file_detail(file_id: str):
@@ -85,22 +29,9 @@ def get_file_detail(file_id: str):
     try:
         file_obj = db.query(models.File).filter(models.File.id == file_id).first()
         if not file_obj:
-            return JSONResponse(
-                status_code=404,
-                content={
-                    "success": False,
-                    "message": "File not found",
-                    "error": {
-                        "code": "FILE_NOT_FOUND",
-                        "message": "File not found"
-                    }
-                }
-            )
-        
-        # Get the related OCR job
-        ocr_job = db.query(models.OcrJob).filter(models.OcrJob.file_id == file_obj.id).first()
+            return error_response("FILE_NOT_FOUND", "File not found", status_code=404)
 
-        # Get file format
+        ocr_job = db.query(models.OcrJob).filter(models.OcrJob.file_id == file_obj.id).first()
         file_format = None
         if file_obj.content_type:
             file_format = file_obj.content_type.split('/')[-1].upper()
@@ -119,7 +50,6 @@ def get_file_detail(file_id: str):
         except Exception:
             file_url = None
 
-        # Format timestamp untuk display
         formatted_timestamp = None
         if ocr_job and ocr_job.timestamp_info:
             formatted_timestamp = format_timestamp_for_display(ocr_job.timestamp_info)
@@ -138,28 +68,16 @@ def get_file_detail(file_id: str):
             timestamp=formatted_timestamp
         )
 
-        return JSONResponse(
-            status_code=200,
-            content=jsonable_encoder({
-                "success": True,
-                "data": file_detail.dict(),
-                "message": "File detail retrieved successfully"
-            })
+        return ok_response(
+            data=file_detail,
+            message="File detail retrieved successfully"
         )
         
     except Exception as e:
-        print(e)
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": "Failed to retrieve file detail",
-                "error": {
-                    "code": "FILE_DETAIL_ERROR",
-                    "message": f"Failed to retrieve file detail: {str(e)}"
-                }
-            }
-        )
+        db.rollback()
+        logger.error("Failed to retrieve file detail: %s", e)
+        return error_response("FILE_DETAIL_ERROR", "Failed to retrieve file detail", status_code=500, description=f"Failed to initiate job retry: {str(e)}")
+
     finally:
         db.close()
 
@@ -177,8 +95,7 @@ def list_files(
         query = db.query(models.File, models.OcrJob).outerjoin(
             models.OcrJob, models.File.id == models.OcrJob.file_id
         )
-        
-        # Apply filters
+
         if search:
             query = query.filter(
                 or_(
@@ -216,23 +133,17 @@ def list_files(
                     query = query.filter(or_(*date_conditions))
         
         query = query.order_by(models.OcrJob.started_at.desc())
-        
-        # Get total count
         total_count = query.count()
-        
-        # Apply pagination
         offset = (page - 1) * page_size
         files_jobs = query.offset(offset).limit(page_size).all()
         
         # Format response
         files_data = []
         for file_obj, job_obj in files_jobs:
-            # Format timestamp for display
             formatted_timestamp = None
             if job_obj and job_obj.timestamp_info:
                 formatted_timestamp = format_timestamp_for_display(job_obj.timestamp_info)
 
-            # Generate presigned URL seperti di detail
             file_url = None
             try:
                 file_url = presigned_get(
@@ -259,37 +170,23 @@ def list_files(
         
         total_pages = math.ceil(total_count / page_size)
         
-        return JSONResponse(
-            status_code=200,
-            content=jsonable_encoder({
-                "success": True,
-                "data": {
-                    "files": [file.model_dump(exclude_none=True) for file in files_data],
-                    "pagination": {
-                        "page": page,
-                        "page_size": page_size,
-                        "total_count": total_count,
-                        "total_pages": total_pages,
-                        "has_next": page < total_pages,
-                        "has_prev": page > 1
-                    }
-                },
-                "message": "Files retrieved successfully"
-            })
-        )
-        
-    except Exception as e:
-        print(e)
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": "Failed to retrieve files",
-                "error": {
-                    "code": "FILES_GET_ERROR",
-                    "message": f"Failed to retrieve files: {str(e)}"
+        return ok_response(
+            data={
+                "files": [file.model_dump(exclude_none=True) for file in files_data],
+                "pagination": {
+                    "page": page,
+                    "page_size": page_size,
+                    "total_count": total_count,
+                    "total_pages": total_pages,
+                    "has_next": page < total_pages,
+                    "has_prev": page > 1
                 }
             }
         )
+
+    except Exception as e:
+        logger.error("Failed to retrieve files: %s", e)
+        return error_response("FILES_GET_ERROR", "Failed to retrieve files", status_code=500, description=f"Failed to retrieve files: {str(e)}")
+
     finally:
         db.close()
