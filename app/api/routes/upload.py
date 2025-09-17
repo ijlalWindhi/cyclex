@@ -32,7 +32,7 @@ async def upload_image(file: UploadFile = File(...)):
                 }
             )
         
-        object_name = f"{uuid4()}_{file.filename}"
+        object_name = f"knowledge/{uuid4()}_{file.filename}"
         
         # Upload to storage
         upload_bytes(settings.minio_bucket, object_name, content, file.content_type)
