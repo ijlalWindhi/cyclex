@@ -75,7 +75,7 @@ spec:
           command:
             - "/bin/sh"
             - "-lc"
-            - "celery -A app.tasks.ocr_tasks.celery_app worker -Q ocr --loglevel=INFO"
+            - "celery -A app.tasks.ocr_tasks.celery_app worker -Q ocr -l INFO -c 1 --prefetch-multiplier=1 --pool=solo --hostname=ocr@%h"
           envFrom:
             - configMapRef:
                 name: be-cyclex-env

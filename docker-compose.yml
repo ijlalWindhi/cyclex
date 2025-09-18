@@ -27,7 +27,15 @@ services:
     env_file: .env
     depends_on:
       - qdrant
-    command: ["/bin/bash","-lc","celery -A app.tasks.ocr_tasks.celery_app worker -Q ocr --loglevel=INFO"]
+    command: >
+      /bin/bash -lc
+      "celery -A app.tasks.ocr_tasks.celery_app worker
+      -Q ocr
+      -l INFO
+      -c 1
+      --prefetch-multiplier=1
+      --pool=solo
+      --hostname=ocr@%h"
 
 volumes:
   qdrant:
