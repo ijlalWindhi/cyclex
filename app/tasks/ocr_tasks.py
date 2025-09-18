@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone, timedelta
+from contextlib import contextmanager
 
 from celery import Celery
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from psycopg.errors import Error as PsycopgError
 
 from app.core.config import get_settings
 from app.db.session import SessionLocal
@@ -28,12 +31,16 @@ celery_app.conf.update(
     broker_url=settings.celery_broker,
     result_backend=settings.celery_backend,
     task_default_queue="ocr",
+    worker_prefetch_multiplier=1,
     task_acks_late=True,
     broker_connection_retry_on_startup=True,
     task_serializer="json",
     accept_content=["json"],
     result_serializer="json",
-    worker_prefetch_multiplier=1,
+    task_time_limit=360,
+    task_soft_time_limit=300,
+    worker_concurrency=1,
+    worker_max_tasks_per_child=10,
 )
 
 
@@ -68,12 +75,29 @@ def _extract_individual_fields(fields: dict) -> dict:
     return extracted
 
 
+@contextmanager
+def _db_session():
+    """
+    Context manager: 1 task = 1 session (atau 1 fase = 1 session).
+    Selalu commit jika sukses, rollback jika gagal, dan close di akhir.
+    """
+    db = SessionLocal()
+    try:
+        yield db
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
 @celery_app.task(
     name="app.tasks.ocr_tasks.process_job",
     bind=True,
-    max_retries=2,
-    autoretry_for=(Exception,),
-    retry_backoff=5,
+    max_retries=5,
+    autoretry_for=(OperationalError, PsycopgError),
+    retry_backoff=True,
     retry_jitter=True,
 )
 def process_job(self, job_id: str) -> dict:
@@ -85,33 +109,44 @@ def process_job(self, job_id: str) -> dict:
       4) Bentuk teks kanonik (6 baris) → index ke Qdrant (text)
       5) Jika ada grade: hitung fitur visual → index ke Qdrant (image)
     """
-    db = _get_db()
-    try:
+    # === Fase 1: ambil job+file & mark processing (transaksi singkat) ===
+    with _db_session() as db:
         job: models.OcrJob | None = db.get(models.OcrJob, job_id)
         if not job:
             raise RuntimeError(f"OCR job {job_id} not found")
-
-        # mark processing
         job.status = "processing"
         job.engine = "tesseract"
         job.lang = settings.ocr_lang
         job.started_at = datetime.now(timezone(timedelta(hours=7)))
-        db.commit()
-
-        # get file
         file: models.File | None = db.get(models.File, job.file_id)
         if not file:
             raise RuntimeError(f"File {job.file_id} not found for job {job_id}")
-
         bucket = file.bucket or settings.minio_bucket
-        img_bytes = get_object_bytes(bucket, file.object_name)
+        object_name = file.object_name
+        file_id_str = str(file.id)
 
-        fields, raw_text = read_overlay_fields(img_bytes)
+    # === Fase 2: operasi berat di luar transaksi ===
+    img_bytes = get_object_bytes(bucket, object_name)
+    fields, raw_text = read_overlay_fields(img_bytes)
+    individual_fields = _extract_individual_fields(fields)
 
-        # Extract individual fields for database columns
-        individual_fields = _extract_individual_fields(fields)
+    tuned_bytes = None
+    tuned_object_name = None
+    tuned_meta = None
+    try:
+        tuned_bytes, tuned_meta = tune_for_vision(img_bytes)
+        tuned_object_name = f"tunning/{object_name}"
+        if tuned_object_name.count("tunning/") > 1:
+            tuned_object_name = tuned_object_name.replace("tunning/tunning/", "tunning/", 1)
+        upload_bytes(bucket, tuned_object_name, tuned_bytes, content_type="image/jpeg")
+    except Exception as e:
+        logger.exception("Tuning image failed: %s", e)
 
-        # save ocr result to job (both original fields and individual columns)
+    # === Fase 3: simpan hasil OCR ke DB (transaksi singkat) ===
+    with _db_session() as db:
+        job = db.get(models.OcrJob, job_id)
+        if not job:
+            raise RuntimeError(f"OCR job {job_id} not found (post OCR)")
         job.raw_text = raw_text
         job.fields = fields
         job.license_plate = individual_fields['license_plate']
@@ -129,69 +164,62 @@ def process_job(self, job_id: str) -> dict:
         job.block_name = individual_fields['block_name']
         job.block_code = individual_fields['block_code']
         job.timestamp_info = individual_fields['timestamp_raw']
-        db.commit()
 
-        # ---- canonic document (6 line) for RAG text
-        doc_text = canonical_text(fields)
-        doc = models.Document(file_id=file.id, text=doc_text, meta=fields)
+    # === Fase 4: buat dokumen kanonik & commit (transaksi singkat) ===
+    doc_text = canonical_text(fields)
+    with _db_session() as db:
+        doc = models.Document(file_id=file_id_str, text=doc_text, meta=fields)
         db.add(doc)
-        db.commit()
+        # setelah commit oleh context manager, doc.id sudah tersedia
+    doc_id: str
+    with _db_session() as db:
+        # ambil id dokumen terakhir untuk file ini (aman jika 1 doc/file)
+        last_doc = (
+            db.query(models.Document)
+            .filter(models.Document.file_id == file_id_str)
+            .order_by(models.Document.created_at.desc())
+            .first()
+        )
+        doc_id = str(last_doc.id) if last_doc else ""
 
-        # index to Qdrant (text collection)
-        try:
-            upsert_text(str(doc.id), doc_text, fields)
-        except Exception as e:
-            logger.exception("Failed upsert_text to Qdrant: %s", e)
-
-        tuned_bytes = None
-        tuned_object_name = None
-        tuned_meta = None
-        try:
-            tuned_bytes, tuned_meta = tune_for_vision(img_bytes)
-            tuned_object_name = f"tunning/{file.object_name}"
-            if tuned_object_name.count("tunning/") > 1:
-                tuned_object_name = tuned_object_name.replace("tunning/tunning/", "tunning/", 1)
-            upload_bytes(bucket, tuned_object_name, tuned_bytes, content_type="image/jpeg")
-        except Exception as e:
-            logger.exception("Tuning image failed: %s", e)
-
-        # Vector image (gunakan gambar hasil tuning jika ada)
-        try:
-            if individual_fields['quality_grade_letter'] or fields.get("grade_letter"):
-                # Pakai tuned image untuk embedding bila tersedia; fallback ke original
-                source_bytes = tuned_bytes if tuned_bytes else img_bytes
-                payload = {
-                    "file_id": str(file.id),
-                    "grade": individual_fields['quality_grade_letter'] or fields.get("grade_letter"),
-                    "license_plate": individual_fields['license_plate'],
-                    "block_name": individual_fields['block_name'],
-                    "bucket": bucket,
-                    "object_name": file.object_name,
-                    "tuned_object_name": tuned_object_name or "",
-                    "tuning": tuned_meta or {},
-                }
-                vec = upsert_image_from_bytes(source_bytes, payload)
-                logger.info("Qdrant image vector inserted, shape=%s", getattr(vec, "shape", None))
-        except Exception as e:
-            logger.exception("Failed upsert_image_vector to Qdrant: %s", e)
-
-        # selesai
-        job.status = "done"
-        job.finished_at = datetime.now(timezone(timedelta(hours=7)))
-        db.commit()
-
-        return {"job_id": job_id, "status": "done", "fields": fields}
-
+    # index ke Qdrant (text)
+    try:
+        if doc_id:
+            upsert_text(doc_id, doc_text, fields)
     except Exception as e:
-        logger.exception("OCR job %s failed: %s", job_id, e)
-        try:
+        logger.exception("Failed upsert_text to Qdrant: %s", e)
+
+    # Vector image (gunakan gambar hasil tuning jika ada)
+    try:
+        if individual_fields['quality_grade_letter'] or fields.get("grade_letter"):
+            source_bytes = tuned_bytes if tuned_bytes else img_bytes
+            payload = {
+                "file_id": file_id_str,
+                "grade": individual_fields['quality_grade_letter'] or fields.get("grade_letter"),
+                "license_plate": individual_fields['license_plate'],
+                "block_name": individual_fields['block_name'],
+                "bucket": bucket,
+                "object_name": object_name,
+                "tuned_object_name": tuned_object_name or "",
+                "tuning": tuned_meta or {},
+            }
+            vec = upsert_image_from_bytes(source_bytes, payload)
+            logger.info("Qdrant image vector inserted, shape=%s", getattr(vec, "shape", None))
+    except Exception as e:
+        logger.exception("Failed upsert_image_vector to Qdrant: %s", e)
+
+    # === Fase 5: selesai (transaksi singkat) ===
+    try:
+        with _db_session() as db:
             job = db.get(models.OcrJob, job_id)
-            if job:
-                job.status = "error"
-                job.error = str(e)
-                job.finished_at = datetime.now(timezone(timedelta(hours=7)))
-                db.commit()
-        finally:
-            raise
-    finally:
-        db.close()
+            if not job:
+                raise RuntimeError(f"OCR job {job_id} not found (finalize)")
+            job.status = "done"
+            job.finished_at = datetime.now(timezone(timedelta(hours=7)))
+    except (OperationalError, PsycopgError):
+        raise
+    except SQLAlchemyError as e:
+        logger.exception("Finalize job failed: %s", e)
+        raise
+
+    return {"job_id": job_id, "status": "done", "fields": fields}
