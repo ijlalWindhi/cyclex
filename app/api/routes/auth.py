@@ -1,34 +1,26 @@
-from fastapi import APIRouter, Depends
-from fastapi.responses import JSONResponse
-from sqlalchemy.orm import Session
-from sqlalchemy import select, update
-from app.db.session import get_db
+from fastapi import APIRouter
+
+from app.db.session import SessionLocal
 from app.db.models import User
 from app.schemas.schemas import *
 from app.core.security import hash_password, verify_password, create_access_token, create_refresh_token, decode_token
 from app.services.otp import create_and_send_otp, verify_otp
 from app.core.config import get_settings
+from app.utils.http import ok_response, error_response
+from app.utils.logger import get_logger
 
+logger = get_logger(__name__)
 settings = get_settings()
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 @router.post("/register")
-async def register(payload: UserCreate, db: Session = Depends(get_db)):
+def register(payload: UserCreate):
+    db = SessionLocal()
     try:
-        exists = db.execute(select(User).where(User.email == payload.email.lower())).scalar_one_or_none()
+        exists = db.query(User).filter(User.email == payload.email.lower()).first()
         if exists:
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "success": False,
-                    "message": "Email already registered",
-                    "error": {
-                        "code": "EMAIL_EXISTS",
-                        "message": "Email already registered"
-                    }
-                }
-            )
+            return error_response("EMAIL_EXISTS", "Email already registered", status_code=400)
         
         user = User(
             email=payload.email.lower(),
@@ -42,128 +34,62 @@ async def register(payload: UserCreate, db: Session = Depends(get_db)):
         db.commit()
         db.refresh(user)
 
-        return JSONResponse(
-            status_code=201,
-            content={
-                "success": True,
-                "data": UserOut.from_orm(user).dict(),
-                "message": "User registered successfully"
-            }
+        return ok_response(
+            data=UserOut.from_orm(user).dict(),
+            message="User registered successfully",
+            status_code=201
         )
     except Exception as e:
         db.rollback()
-        print(e)
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": "Failed to register user",
-                "error": {
-                    "code": "REGISTRATION_ERROR",
-                    "message": f"Failed to register user: {str(e)}"
-                }
-            }
-        )
+        logger.error("Failed to register user: %s", e)
+        return error_response("REGISTRATION_ERROR", "Failed to register user", status_code=500, description=f"Failed to register user: {str(e)}")
+    finally:
+        db.close()
 
 @router.post("/login")
-async def login(data: LoginIn, db: Session = Depends(get_db)):
+async def login(data: LoginIn):
+    db = SessionLocal()
     try:
-        user = db.execute(select(User).where(User.email == data.email.lower())).scalar_one_or_none()
+        user = db.query(User).filter(User.email == data.email.lower()).first()
         if not user or not verify_password(data.password, user.password_hash):
-            return JSONResponse(
-                status_code=401,
-                content={
-                "success": False,
-                "message": "Invalid credentials",
-                "error": {
-                    "code": "INVALID_CREDENTIALS",
-                    "message": "Invalid credentials"
-                }
-            })
+            return error_response("INVALID_CREDENTIALS", "Invalid credentials", status_code=401)
         
         if not user.is_active:
-            return JSONResponse(
-                status_code=403,
-                content={
-                    "success": False,
-                    "message": "User account is disabled",
-                    "error": {
-                        "code": "USER_DISABLED",
-                        "message": "User disabled"
-                    }
-            })
+            return error_response("USER_DISABLED", "User account is disabled", status_code=403)
 
         try:
             await create_and_send_otp(db, user, purpose="login")
             db.commit()
         except ValueError as e:
             db.rollback()
-            return JSONResponse(
-                status_code=429,
-                content={
-                "success": False,
-                "message": "OTP limit exceeded",
-                "error": {
-                    "code": "OTP_LIMIT_EXCEEDED",
-                    "message": str(e)
-                }
-            })
+            return error_response("OTP_LIMIT_EXCEEDED", "OTP limit exceeded", status_code=429, description=str(e))
         
-        return JSONResponse(
-            status_code=200,
-            content={
-            "success": True,
-            "data": {"status": "otp_sent"},
-            "message": "OTP sent successfully"
-        })
+        return ok_response(
+            data={"status": "otp_sent"},
+            message="OTP sent successfully"
+        )
     except Exception as e:
         db.rollback()
-        print(e)
-        return JSONResponse(
-            status_code=500,
-            content={
-            "success": False,
-            "message": "Failed to process login",
-            "error": {
-                "code": "LOGIN_ERROR",
-                "message": f"Failed to process login: {str(e)}"
-            }
-        })
+        logger.error("Failed to process login: %s", e)
+        return error_response("LOGIN_ERROR", "Failed to process login", status_code=500, description=f"Failed to process login: {str(e)}")
+    finally:
+        db.close()
 
 @router.post("/verify-otp")
-async def verify_otp_login(data: OTPVerifyIn, db: Session = Depends(get_db)):
+async def verify_otp_login(data: OTPVerifyIn):
+    db = SessionLocal()
     try:
-        user = db.execute(select(User).where(User.email == data.email.lower())).scalar_one_or_none()
+        user = db.query(User).filter(User.email == data.email.lower()).first()
         if not user:
-            return JSONResponse(
-                status_code=404,
-                content={
-                    "success": False,
-                    "message": "User not found",
-                    "error": {
-                        "code": "USER_NOT_FOUND",
-                        "message": "User not found"
-                    }
-                }
-            )
+            return error_response("USER_NOT_FOUND", "User not found", status_code=404)
 
         ok = await verify_otp(db, user, data.code, purpose=data.purpose)
         if not ok:
             db.commit()
-            return JSONResponse(
-                status_code=401,
-                content={
-                    "success": False,
-                    "message": "Invalid or expired OTP",
-                    "error": {
-                        "code": "INVALID_OTP",
-                        "message": "Invalid or expired OTP"
-                    }
-                }
-            )
+            return error_response("INVALID_OTP", "Invalid or expired OTP", status_code=401)
 
         if not user.is_verified:
-            db.execute(update(User).where(User.id == user.id).values(is_verified=True))
+            db.query(User).filter(User.id == user.id).update({"is_verified": True})
         db.commit()
 
         token_pair = TokenPair(
@@ -171,95 +97,52 @@ async def verify_otp_login(data: OTPVerifyIn, db: Session = Depends(get_db)):
             refresh_token=create_refresh_token(user.id),
         )
 
-        return JSONResponse(
-            status_code=200,
-            content={
-                "success": True,
-                "data": token_pair.dict(),
-                "message": "OTP verified successfully"
-            }
+        return ok_response(
+            data=token_pair.dict(),
+            message="OTP verified successfully"
         )
     except Exception as e:
         db.rollback()
-        print(e)
-        return JSONResponse(
-            status_code=500,
-            content={
-            "success": False,
-            "message": "Failed to verify OTP",
-            "error": {
-                "code": "OTP_VERIFICATION_ERROR",
-                "message": f"Failed to verify OTP: {str(e)}"
-            }
-        })
+        logger.error("Failed to verify OTP: %s", e)
+        return error_response("OTP_VERIFICATION_ERROR", "Failed to verify OTP", status_code=500, description=f"Failed to verify OTP: {str(e)}")
+    finally:
+        db.close()
 
 @router.post("/resend-otp")
-async def resend_otp(data: ResendOTPIn, db: Session = Depends(get_db)):
+async def resend_otp(data: ResendOTPIn):
+    db = SessionLocal()
     try:
-        user = db.execute(select(User).where(User.email == data.email.lower())).scalar_one_or_none()
+        user = db.query(User).filter(User.email == data.email.lower()).first()
         if not user:
-            return JSONResponse(
-                status_code=404,
-                content={
-                "success": False,
-                "message": "User not found",
-                "error": {
-                    "code": "USER_NOT_FOUND",
-                    "message": "User not found"
-                }
-            })
+            return error_response("USER_NOT_FOUND", "User not found", status_code=404)
         
         try:
             await create_and_send_otp(db, user, purpose=data.purpose)
             db.commit()
         except ValueError as e:
             db.rollback()
-            return JSONResponse(
-                status_code=429,
-                content={
-                "success": False,
-                "message": "OTP limit exceeded",
-                "error": {
-                    "code": "OTP_LIMIT_EXCEEDED",
-                    "message": str(e)
-                }
-            })
+            return error_response("OTP_LIMIT_EXCEEDED", "OTP limit exceeded", status_code=429, description=str(e))
 
-        return JSONResponse(
-            status_code=200,
-            content={
-                "success": True,
-                "data": {"status": "sent"},
-                "message": "OTP resent successfully"
-            }
+        return ok_response(
+            data={"status": "sent"},
+            message="OTP resent successfully"
         )
     except Exception as e:
         db.rollback()
-        print(e)
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": "Failed to resend OTP",
-                "error": {
-                    "code": "RESEND_OTP_ERROR",
-                    "message": f"Failed to resend OTP: {str(e)}"
-                }
-            }
-        )
+        logger.error("Failed to resend OTP: %s", e)
+        return error_response("RESEND_OTP_ERROR", "Failed to resend OTP", status_code=500, description=f"Failed to resend OTP: {str(e)}")
+    finally:
+        db.close()
 
 @router.post("/forgot-password")
-async def forgot_password(data: ForgotPasswordIn, db: Session = Depends(get_db)):
+async def forgot_password(data: ForgotPasswordIn):
+    db = SessionLocal()
     try:
-        user = db.execute(select(User).where(User.email == data.email.lower())).scalar_one_or_none()
+        user = db.query(User).filter(User.email == data.email.lower()).first()
         if not user:
-            return JSONResponse(
-                status_code=200,
-                content={
-                    "success": True,
-                    "data": {"status": "sent"},
-                    "message": "If email exists, OTP has been sent"
-                }
+            return ok_response(
+                data={"status": "sent"},
+                message="If email exists, OTP has been sent"
             )
 
         try:
@@ -267,135 +150,65 @@ async def forgot_password(data: ForgotPasswordIn, db: Session = Depends(get_db))
             db.commit()
         except ValueError:
             db.rollback()
-            return JSONResponse(
-                status_code=200,
-                content={
-                    "success": True,
-                    "data": {"status": "sent"},
-                    "message": "If email exists, OTP has been sent"
-                }
+            return ok_response(
+                data={"status": "sent"},
+                message="If email exists, OTP has been sent"
             )
 
-        return JSONResponse(
-            status_code=200,
-            content={
-                "success": True,
-                "data": {"status": "sent"},
-                "message": "If email exists, OTP has been sent"
-            }
+        return ok_response(
+            data={"status": "sent"},
+            message="If email exists, OTP has been sent"
         )
     except Exception as e:
         db.rollback()
-        print(e)
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": "Failed to process forgot password request",
-                "error": {
-                    "code": "FORGOT_PASSWORD_ERROR",
-                    "message": f"Failed to process forgot password request: {str(e)}"
-                }
-            }
-        )
+        logger.error("Failed to process forgot password request: %s", e)
+        return error_response("FORGOT_PASSWORD_ERROR", "Failed to process forgot password request", status_code=500, description=f"Failed to process forgot password request: {str(e)}")
+    finally:
+        db.close()
 
 @router.post("/reset-password")
-async def reset_password(data: ResetPasswordIn, db: Session = Depends(get_db)):
+async def reset_password(data: ResetPasswordIn):
+    db = SessionLocal()
     try:
-        user = db.execute(select(User).where(User.email == data.email.lower())).scalar_one_or_none()
+        user = db.query(User).filter(User.email == data.email.lower()).first()
         if not user:
-            return JSONResponse(
-                status_code=404,
-                content={
-                    "success": False,
-                    "message": "User not found",
-                    "error": {
-                        "code": "USER_NOT_FOUND",
-                        "message": "User not found"
-                    }
-                }
-            )
+            return error_response("USER_NOT_FOUND", "User not found", status_code=404)
 
         ok = await verify_otp(db, user, data.code, purpose="reset_password")
         if not ok:
             db.commit()
-            return JSONResponse(
-                status_code=401,
-                content={
-                    "success": False,
-                    "message": "Invalid or expired OTP",
-                    "error": {
-                        "code": "INVALID_OTP",
-                        "message": "Invalid or expired OTP"
-                    }
-                }
-            )
+            return error_response("INVALID_OTP", "Invalid or expired OTP", status_code=401)
 
         user.password_hash = hash_password(data.new_password)
         db.add(user)
         db.commit()
         
-        return JSONResponse(
-            status_code=200,
-            content={
-                "success": True,
-                "data": {"status": "password_updated"},
-                "message": "Password updated successfully"
-            }
+        return ok_response(
+            data={"status": "password_updated"},
+            message="Password updated successfully"
         )
     except Exception as e:
         db.rollback()
-        print(e)
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": "Failed to reset password",
-                "error": {
-                    "code": "RESET_PASSWORD_ERROR",
-                    "message": f"Failed to reset password: {str(e)}"
-                }
-            }
-        )
+        logger.error("Failed to reset password: %s", e)
+        return error_response("RESET_PASSWORD_ERROR", "Failed to reset password", status_code=500, description=f"Failed to reset password: {str(e)}")
+    finally:
+        db.close()
 
 @router.post("/refresh")
-async def refresh_token(refresh_token: str):
+def refresh_token(refresh_token: str):
     try:
         payload = decode_token(refresh_token)
         if payload.get("scope") != "refresh":
-            return JSONResponse(
-                status_code=401,
-                content={
-                    "success": False,
-                    "message": "Invalid refresh token scope",
-                    "error": {
-                        "code": "INVALID_TOKEN_SCOPE",
-                        "message": "Invalid refresh token scope"
-                    }
-                }
-            )
+            return error_response("INVALID_TOKEN_SCOPE", "Invalid refresh token scope", status_code=401)
+        
         uid = payload["sub"]
         
         token_pair = TokenPair(access_token=create_access_token(uid), refresh_token=refresh_token)
         
-        return JSONResponse(
-            status_code=200,
-            content={
-                "success": True,
-                "data": token_pair.dict(),
-                "message": "Token refreshed successfully"
-            }
+        return ok_response(
+            data=token_pair.dict(),
+            message="Token refreshed successfully"
         )
     except Exception as e:
-        print(e)
-        return JSONResponse(
-            status_code=401,
-            content={
-                "success": False,
-                "message": "Invalid refresh token",
-                "error": {
-                    "code": "INVALID_REFRESH_TOKEN",
-                    "message": f"Invalid refresh token: {str(e)}"
-                }
-            }
-        )
+        logger.error("Invalid refresh token: %s", e)
+        return error_response("INVALID_REFRESH_TOKEN", "Invalid refresh token", status_code=401, description=f"Invalid refresh token: {str(e)}")
