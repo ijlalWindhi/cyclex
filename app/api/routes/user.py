@@ -1,122 +1,83 @@
-from fastapi import APIRouter, Depends
-from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse
-from sqlalchemy.orm import Session
-from sqlalchemy import select, update, delete
-from app.db.session import get_db
+from fastapi import APIRouter, Depends, Query
+from typing import Optional
+
+from app.db.session import SessionLocal
 from app.db.models import User
 from app.schemas.schemas import UserOut, UserCreate, UserUpdate
 from app.core.security import hash_password
 from app.api.deps import get_current_user, require_admin
+from app.utils.http import ok_response, error_response
+from app.utils.logger import get_logger
 
+logger = get_logger(__name__)
 router = APIRouter(prefix="/users", tags=["users"])
 
 @router.get("/me")
 async def me(user: User = Depends(get_current_user)):
     try:
-        return JSONResponse(
-            status_code=200,
-            content=jsonable_encoder({
-                "success": True,
-                "data": UserOut.from_orm(user).dict(),
-                "message": "User data retrieved successfully"
-            })
+        if not isinstance(user, User):
+            return user
+        
+        return ok_response(
+            data=UserOut.from_orm(user).dict(),
+            message="User data retrieved successfully"
         )
     except Exception as e:
-        print(e)
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": "Failed to retrieve user data",
-                "error": {
-                    "code": "USER_DATA_ERROR",
-                    "message": f"Failed to retrieve user data: {str(e)}"
-                }
-            }
-        )
+        logger.error("Failed to retrieve user data: %s", e)
+        return error_response("USER_DATA_ERROR", "Failed to retrieve user data", status_code=500, description=f"Failed to retrieve user data: {str(e)}")
 
 @router.get("/", dependencies=[Depends(require_admin)])
-async def list_users(
-    page: int = 1, 
-    limit: int = 10,
-    src: str = None,
-    db: Session = Depends(get_db)
+def list_users(
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=10, ge=1, le=100),
+    src: Optional[str] = Query(default=None),
 ):
+    db = SessionLocal()
     try:
-        if page < 1:
-            page = 1
-        if limit < 1:
-            limit = 10
-        if limit > 100:
-            limit = 100
         offset = (page - 1) * limit
-        query = select(User)
+        query = db.query(User)
 
         if src:
             search_term = f"%{src.lower()}%"
-            query = query.where(
+            query = query.filter(
                 (User.name.ilike(search_term)) | 
                 (User.email.ilike(search_term))
             )
-        total_count = db.execute(query).scalars().all()
-        total = len(total_count)        
-        users = db.execute(
-            query.offset(offset).limit(limit)
-        ).scalars().all()
         
-        total_pages = (total + limit - 1) // limit
+        total_count = query.count()        
+        users = query.offset(offset).limit(limit).all()
+        
+        total_pages = (total_count + limit - 1) // limit
         has_next = page < total_pages
         has_prev = page > 1
         
-        return JSONResponse(
-            status_code=200,
-            content=jsonable_encoder({
-                "success": True,
-                "data": [UserOut.from_orm(user).dict() for user in users],
-                "meta": {
-                    "pagination": {
-                        "page": page,
-                        "limit": limit,
-                        "total": total,
-                        "total_pages": total_pages,
-                        "has_next": has_next,
-                        "has_prev": has_prev
-                    }
-                },
-                "message": "Users list retrieved successfully"
-            })
+        return ok_response(
+            data={
+                "users": [UserOut.from_orm(user).dict() for user in users],
+                "pagination": {
+                    "page": page,
+                    "limit": limit,
+                    "total": total_count,
+                    "total_pages": total_pages,
+                    "has_next": has_next,
+                    "has_prev": has_prev
+                }
+            },
+            message="Users list retrieved successfully"
         )
     except Exception as e:
-        print(e)
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": "Failed to retrieve users list",
-                "error": {
-                    "code": "USERS_LIST_ERROR",
-                    "message": f"Failed to retrieve users list: {str(e)}"
-                }
-            }
-        )
+        logger.error("Failed to retrieve users list: %s", e)
+        return error_response("USERS_LIST_ERROR", "Failed to retrieve users list", status_code=500, description=f"Failed to retrieve users list: {str(e)}")
+    finally:
+        db.close()
 
 @router.post("/", dependencies=[Depends(require_admin)])
-async def create_user(payload: UserCreate, db: Session = Depends(get_db)):
+def create_user(payload: UserCreate):
+    db = SessionLocal()
     try:
-        exists = db.execute(select(User).where(User.email == payload.email.lower())).scalar_one_or_none()
+        exists = db.query(User).filter(User.email == payload.email.lower()).first()
         if exists:
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "success": False,
-                    "message": "Email already registered",
-                    "error": {
-                        "code": "EMAIL_EXISTS",
-                        "message": "Email already registered"
-                    }
-                }
-            )
+            return error_response("EMAIL_EXISTS", "Email already registered", status_code=400)
         
         user = User(
             email=payload.email.lower(),
@@ -129,85 +90,44 @@ async def create_user(payload: UserCreate, db: Session = Depends(get_db)):
         db.commit()
         db.refresh(user)
         
-        return JSONResponse(
-            status_code=201,
-            content={
-                "success": True,
-                "data": UserOut.from_orm(user).dict(),
-                "message": "User created successfully"
-            }
+        return ok_response(
+            data=UserOut.from_orm(user).dict(),
+            message="User created successfully",
+            status_code=201
         )
     except Exception as e:
         db.rollback()
-        print(e)
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": "Failed to create user",
-                "error": {
-                    "code": "USER_CREATE_ERROR",
-                    "message": f"Failed to create user: {str(e)}"
-                }
-            }
-        )
+        logger.error("Failed to create user: %s", e)
+        return error_response("USER_CREATE_ERROR", "Failed to create user", status_code=500, description=f"Failed to create user: {str(e)}")
+    finally:
+        db.close()
 
 @router.get("/{user_id}", dependencies=[Depends(require_admin)])
-async def get_user(user_id: str, db: Session = Depends(get_db)):
+def get_user(user_id: str):
+    db = SessionLocal()
     try:
-        user = db.execute(select(User).where(User.id == user_id)).scalar_one_or_none()
+        user = db.query(User).filter(User.id == user_id).first()
         if not user:
-            return JSONResponse(
-                status_code=404,
-                content={
-                    "success": False,
-                    "message": "User not found",
-                    "error": {
-                        "code": "USER_NOT_FOUND",
-                        "message": "User not found"
-                    }
-                }
-            )
+            return error_response("USER_NOT_FOUND", "User not found", status_code=404)
         
-        return JSONResponse(
-            status_code=200,
-            content={
-                "success": True,
-                "data": UserOut.from_orm(user).dict(),
-                "message": "User data retrieved successfully"
-            }
+        return ok_response(
+            data=UserOut.from_orm(user).dict(),
+            message="User data retrieved successfully"
         )
     except Exception as e:
-        print(e)
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": "Failed to retrieve user data",
-                "error": {
-                    "code": "USER_GET_ERROR",
-                    "message": f"Failed to retrieve user data: {str(e)}"
-                }
-            }
-        )
+        logger.error("Failed to retrieve user data: %s", e)
+        return error_response("USER_GET_ERROR", "Failed to retrieve user data", status_code=500, description=f"Failed to retrieve user data: {str(e)}")
+    finally:
+        db.close()
 
 @router.patch("/{user_id}", dependencies=[Depends(require_admin)])
-async def update_user(user_id: str, payload: UserUpdate, db: Session = Depends(get_db)):
+def update_user(user_id: str, payload: UserUpdate):
+    db = SessionLocal()
     try:
         # Check if user exists first
-        existing_user = db.execute(select(User).where(User.id == user_id)).scalar_one_or_none()
+        existing_user = db.query(User).filter(User.id == user_id).first()
         if not existing_user:
-            return JSONResponse(
-                status_code=404,
-                content={
-                    "success": False,
-                    "message": "User not found",
-                    "error": {
-                        "code": "USER_NOT_FOUND",
-                        "message": "User not found"
-                    }
-                }
-            )
+            return error_response("USER_NOT_FOUND", "User not found", status_code=404)
 
         values = {}
         if payload.name is not None: 
@@ -220,74 +140,41 @@ async def update_user(user_id: str, payload: UserUpdate, db: Session = Depends(g
             values["password_hash"] = hash_password(payload.password)
         
         if values:
-            db.execute(update(User).where(User.id == user_id).values(**values))
+            db.query(User).filter(User.id == user_id).update(values)
             db.commit()
         
-        user = db.execute(select(User).where(User.id == user_id)).scalar_one_or_none()
+        user = db.query(User).filter(User.id == user_id).first()
         
-        return JSONResponse(
-            status_code=200,
-            content={
-                "success": True,
-                "data": UserOut.from_orm(user).dict(),
-                "message": "User updated successfully"
-            }
+        return ok_response(
+            data=UserOut.from_orm(user).dict(),
+            message="User updated successfully"
         )
     except Exception as e:
-        print(e)
+        logger.error("Failed to update user: %s", e)
         db.rollback()
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": "Failed to update user",
-                "error": {
-                    "code": "USER_UPDATE_ERROR",
-                    "message": f"Failed to update user: {str(e)}"
-                }
-            }
-        )
+        return error_response("USER_UPDATE_ERROR", "Failed to update user", status_code=500, description=f"Failed to update user: {str(e)}")
+    finally:
+        db.close()
 
 @router.delete("/{user_id}", dependencies=[Depends(require_admin)])
-async def delete_user(user_id: str, db: Session = Depends(get_db)):
+def delete_user(user_id: str):
+    db = SessionLocal()
     try:
         # Check if user exists first
-        user = db.execute(select(User).where(User.id == user_id)).scalar_one_or_none()
+        user = db.query(User).filter(User.id == user_id).first()
         if not user:
-            return JSONResponse(
-                status_code=404,
-                content={
-                    "success": False,
-                    "message": "User not found",
-                    "error": {
-                        "code": "USER_NOT_FOUND",
-                        "message": "User not found"
-                    }
-                }
-            )
+            return error_response("USER_NOT_FOUND", "User not found", status_code=404)
         
-        db.execute(delete(User).where(User.id == user_id))
+        db.query(User).filter(User.id == user_id).delete()
         db.commit()
         
-        return JSONResponse(
-            status_code=200,
-            content={
-                "success": True,
-                "data": {"status": "deleted"},
-                "message": "User deleted successfully"
-            }
+        return ok_response(
+            data={"status": "deleted"},
+            message="User deleted successfully"
         )
     except Exception as e:
-        print(e)
+        logger.error("Failed to delete user: %s", e)
         db.rollback()
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": "Failed to delete user",
-                "error": {
-                    "code": "USER_DELETE_ERROR",
-                    "message": f"Failed to delete user: {str(e)}"
-                }
-            }
-        )
+        return error_response("USER_DELETE_ERROR", "Failed to delete user", status_code=500, description=f"Failed to delete user: {str(e)}")
+    finally:
+        db.close()
