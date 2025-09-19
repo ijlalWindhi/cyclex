@@ -1,11 +1,9 @@
 import math
 from typing import Optional
-import re
 from datetime import datetime
 from fastapi import APIRouter, Query
 from sqlalchemy import or_
 
-from app.core.config import get_settings
 from app.db.session import SessionLocal
 from app.db import models
 from app.schemas.schemas import FileListResponse, FileDetailResponse
@@ -18,7 +16,6 @@ from app.utils.format import (
 )
 
 logger = get_logger(__name__)
-settings = get_settings()
 router = APIRouter(prefix="/file-management", tags=["file management"])
 
 @router.get("/files/{file_id}")
