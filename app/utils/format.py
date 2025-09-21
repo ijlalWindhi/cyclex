@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 from typing import Optional
 from datetime import datetime
+from zoneinfo import ZoneInfo
+JAKARTA = ZoneInfo("Asia/Jakarta")
 
 def parse_timestamp_info(timestamp_str: str) -> Optional[datetime]:
     """
@@ -47,6 +49,37 @@ def format_timestamp_for_display(timestamp_str: str) -> Optional[str]:
     if parsed_dt:
         return parsed_dt.strftime("%d-%m-%Y %H:%M")
     return timestamp_str
+
+def format_time_for_display(value, *, fmt="%d-%m-%Y %H:%M"):
+    """
+    value bisa string atau datetime.
+    fmt default: dd-mm-yyyy hh:mm  (pakai %M untuk menit, %S untuk detik)
+    """
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        s = str(value).strip()
+        dt = None
+        for pattern in (
+            "%Y-%m-%d %H:%M:%S.%f %z",  # ex: 2025-09-18 20:30:18.182 +0700
+            "%Y-%m-%d %H:%M:%S %z",
+            "%Y-%m-%d %H:%M:%S.%f",
+            "%Y-%m-%d %H:%M:%S",
+        ):
+            try:
+                dt = datetime.strptime(s, pattern)
+                break
+            except ValueError:
+                continue
+        if dt is None:
+            return s
+
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=JAKARTA)
+
+    dt_local = dt.astimezone(JAKARTA)
+
+    return dt_local.strftime(fmt)
 
 def format_size(size_in_bytes: int) -> str:
     """

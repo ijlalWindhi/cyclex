@@ -47,6 +47,10 @@ class FileListResponse(BaseModel):
     id: UUID
     job_id: Optional[UUID] = None
     file_size: Optional[str] = None
+    started_at: Optional[str] = None
+    finished_at: Optional[str] = None
+    duration_seconds: Optional[int] = None
+    error: Optional[str] = None
 
 class FileDetailResponse(BaseModel):
     id: UUID
@@ -60,6 +64,10 @@ class FileDetailResponse(BaseModel):
     block_name: Optional[str] = None
     block_code: Optional[str] = None
     timestamp: Optional[str] = None
+    started_at: Optional[str] = None
+    finished_at: Optional[str] = None
+    duration_seconds: Optional[int] = None
+    error: Optional[str] = None
 
 class UserCreate(BaseModel):
     email: EmailStr

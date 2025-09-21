@@ -13,6 +13,7 @@ from app.utils.http import ok_response, error_response
 from app.utils.format import (
     format_timestamp_for_display,
     format_size,
+    format_time_for_display
 )
 
 logger = get_logger(__name__)
@@ -60,7 +61,11 @@ def get_file_detail(file_id: str):
             no_spta=ocr_job.no_spta if ocr_job else None,
             block_name=ocr_job.block_name if ocr_job else None,
             block_code=ocr_job.block_code if ocr_job else None,
-            timestamp=formatted_timestamp
+            timestamp=formatted_timestamp,
+            started_at=format_time_for_display(ocr_job.started_at, fmt="%d-%m-%Y %H:%M:%S") if ocr_job and ocr_job.started_at else None,
+            finished_at=format_time_for_display(ocr_job.finished_at, fmt="%d-%m-%Y %H:%M:%S") if ocr_job and ocr_job.finished_at else None,
+            duration_seconds=(ocr_job.finished_at - ocr_job.started_at).seconds if ocr_job and ocr_job.started_at and ocr_job.finished_at else None,
+            error=ocr_job.error if ocr_job else None
         )
 
         return ok_response(
@@ -160,14 +165,18 @@ def list_files(
                 id=file_obj.id if file_obj else None,
                 file_size=format_size(file_obj.size),
                 file_url=file_url,
-                job_id=job_obj.id if job_obj else None
+                job_id=job_obj.id if job_obj else None,
+                started_at=format_time_for_display(job_obj.started_at, fmt="%d-%m-%Y %H:%M:%S") if job_obj and job_obj.started_at else None,
+                finished_at=format_time_for_display(job_obj.finished_at, fmt="%d-%m-%Y %H:%M:%S") if job_obj and job_obj.finished_at else None,
+                duration_seconds=(job_obj.finished_at - job_obj.started_at).seconds if job_obj and job_obj.started_at and job_obj.finished_at else None,
+                error=job_obj.error if job_obj else None
             ))
         
         total_pages = math.ceil(total_count / page_size)
         
         return ok_response(
             data={
-                "files": [file.model_dump(exclude_none=True) for file in files_data],
+                "files": [file.model_dump() for file in files_data],
                 "pagination": {
                     "page": page,
                     "page_size": page_size,
