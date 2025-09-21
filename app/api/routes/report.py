@@ -16,6 +16,7 @@ from app.services.vectorstore import search_image_from_bytes, _embed_image_from_
 from app.services.llm import explain_grade
 from app.utils.logger import get_logger
 from app.utils.http import ok_response, error_response
+from app.tasks.cctv_tasks import scan_cctv_and_enqueue
 from app.utils.format import (
     format_size,
 )
@@ -426,3 +427,8 @@ async def classify_sugarcane(
         },
     }
     return ok_response(data=data, message="Image classified & saved successfully.")
+
+@router.post("/ingest-cctv/scan")
+def trigger_scan():
+    res = scan_cctv_and_enqueue.delay()
+    return ok_response(data={"task_id": res.id}, message="Scan enqueued")

@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, Integer, Text, JSON, ForeignKey, Boolean, TIMESTAMP, func
+from sqlalchemy import Column, String, Integer, Text, JSON, ForeignKey, Boolean, TIMESTAMP, func, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship, Mapped, mapped_column
 import uuid
@@ -71,7 +71,6 @@ class User(Base):
         back_populates="user", cascade="all, delete-orphan"
     )
 
-
 class UserOTP(Base):
     __tablename__ = "user_otps"
 
@@ -87,7 +86,6 @@ class UserOTP(Base):
     fail_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
     user: Mapped["User"] = relationship(back_populates="otps")
-
 
 class Report(Base):
     __tablename__ = "reports"
@@ -108,3 +106,23 @@ class Report(Base):
     maturity = Column(String(255), nullable=True)
     sugarcane_stalk = Column(String(255), nullable=True)
     created_at = Column(TIMESTAMP(timezone=True), server_default=func.now(), nullable=False)
+
+class ProcessedFile(Base):
+    __tablename__ = "processed_files"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    source = Column(String(50), nullable=False, default="cctv")
+    bucket = Column(String(255), nullable=False)
+    object_name = Column(String(1024), nullable=False)
+    etag = Column(String(128), nullable=True)
+    content_type = Column(String(128), nullable=True)
+    size = Column(Integer, nullable=True)
+    status = Column(String(20), nullable=False, default="done")
+    error_message = Column(Text, nullable=True)
+    report_id = Column(UUID(as_uuid=True), ForeignKey("reports.id"), nullable=True)
+    report = relationship("Report", backref="processed_from")
+    processed_at = Column(TIMESTAMP(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("bucket", "object_name", name="uq_processed_bucket_object"),
+    )

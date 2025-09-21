@@ -3,6 +3,7 @@ from app.core.config import get_settings
 from datetime import timedelta
 from io import BytesIO
 import urllib3
+from typing import List, Tuple
 
 settings = get_settings()
 
@@ -30,7 +31,6 @@ def get_minio_client() -> Minio:
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
     
     return client
-
 
 def get_minio_public_client() -> Minio:
     endpoint = getattr(settings, "minio_public_endpoint", None) or settings.minio_endpoint
@@ -127,6 +127,35 @@ def get_object_bytes(bucket: str, object_name: str) -> bytes:
     except Exception as e:
         print(f"Error getting object from bucket {bucket}, object {object_name}: {str(e)}")
         raise
+
+def list_objects(bucket: str, prefix: str, limit: int = 1000) -> List[Tuple[str, dict]]:
+    """
+    Return list of (object_name, meta-ish) up to `limit`.
+    """
+    client = get_minio_client()
+    out = []
+    for i, obj in enumerate(client.list_objects(bucket, prefix=prefix, recursive=True)):
+        if i >= limit:
+            break
+        out.append((obj.object_name, {
+            "etag": getattr(obj, "etag", None),
+            "size": getattr(obj, "size", None),
+            "last_modified": getattr(obj, "last_modified", None).isoformat() if getattr(obj, "last_modified", None) else None,
+            "content_type": None,
+        }))
+    return out
+
+def get_object_bytes_with_meta(bucket: str, object_name: str):
+    client = get_minio_client()
+    resp = client.get_object(bucket, object_name)
+    data = resp.read()
+    meta = {
+        "etag": resp.getheader("ETag"),
+        "content_type": resp.getheader("Content-Type") or "image/jpeg",
+        "size": len(data),
+    }
+    resp.close(); resp.release_conn()
+    return data, meta
 
 # Test connection function
 def test_minio_connection():
