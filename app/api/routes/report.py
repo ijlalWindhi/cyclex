@@ -177,7 +177,8 @@ def list_reports(
                 brix=r.brix,
                 sugar_yield=r.sugar_yield,
                 maturity=r.maturity,
-                file_url=file_url
+                file_url=file_url,
+                classified=bool(r.classified)
             ))
         total_pages = math.ceil(total_count / page_size)
         return ok_response(
@@ -248,7 +249,9 @@ def get_report_detail(report_id: str):
             freshness=r.freshness,
             cleanliness=r.cleanliness,
             maturity=r.maturity,
-            sugarcane_stalk=r.sugarcane_stalk
+            sugarcane_stalk=r.sugarcane_stalk,
+            classified=bool(r.classified),
+            llm_explanation=r.llm_explanation,
         )
 
         return ok_response(
@@ -347,6 +350,8 @@ async def classify_sugarcane(
             cleanliness=cmap.get("Kebersihan") if classified else None,
             maturity=cmap.get("Kematangan") if classified else None,
             sugarcane_stalk=cmap.get("Batang") if classified else None,
+            classified=bool(classified),
+            llm_explanation=explanation if classified else None,
         )
         db.add(report)
         db.commit()

@@ -106,6 +106,8 @@ class Report(Base):
     maturity = Column(String(255), nullable=True)
     sugarcane_stalk = Column(String(255), nullable=True)
     created_at = Column(TIMESTAMP(timezone=True), server_default=func.now(), nullable=False)
+    classified = Column(Boolean, default=False, nullable=False)
+    llm_explanation = Column(Text, nullable=True)
 
 class ProcessedFile(Base):
     __tablename__ = "processed_files"

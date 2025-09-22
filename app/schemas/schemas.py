@@ -124,6 +124,7 @@ class ReportListItem(BaseModel):
     sugar_yield: Optional[str] = None
     maturity: Optional[str] = None
     file_url: Optional[str] = None
+    classified: bool = False
 
 class ReportDetailResponse(BaseModel):
     id: UUID
@@ -142,3 +143,5 @@ class ReportDetailResponse(BaseModel):
     cleanliness: Optional[str] = None
     maturity: Optional[str] = None
     sugarcane_stalk: Optional[str] = None
+    classified: bool = False
+    llm_explanation: Optional[str] = None
