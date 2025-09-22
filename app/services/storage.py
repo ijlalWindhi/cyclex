@@ -69,17 +69,18 @@ def ensure_bucket(bucket: str):
         print(f"Error ensuring bucket {bucket}: {str(e)}")
         raise
 
-def upload_bytes(bucket: str, object_name: str, data: bytes, content_type: str | None = None) -> None:
+def upload_bytes(bucket: str, object_name: str, data: bytes, content_type: str | None = None) -> str:
     try:
         client = get_minio_client()
         ensure_bucket(bucket)
-        client.put_object(
+        result = client.put_object(
             bucket, 
             object_name, 
             data=BytesIO(data), 
             length=len(data), 
             content_type=content_type
         )
+        return (result.etag or "").strip('"')
     except Exception as e:
         print(f"Error uploading to bucket {bucket}, object {object_name}: {str(e)}")
         raise
