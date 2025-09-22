@@ -182,7 +182,7 @@ def list_reports(
         total_pages = math.ceil(total_count / page_size)
         return ok_response(
             data={
-                "reports": [it.model_dump(exclude_none=True) for it in items],
+                "reports": [it.model_dump() for it in items],
                 "pagination": {
                     "page": page,
                     "page_size": page_size,
@@ -252,7 +252,7 @@ def get_report_detail(report_id: str):
         )
 
         return ok_response(
-            data=payload.model_dump(exclude_none=True),
+            data=payload.model_dump(),
             message="Report detail retrieved successfully"
         )
 
@@ -270,6 +270,7 @@ async def classify_sugarcane(
 ):
     top_k = 5
     require_min_score = 0.90
+    require_min_confidence = 0.50
 
     if not file.content_type or not file.content_type.startswith(("image/",)):
         return error_response("invalid_file", "Please upload image (image/*).", status_code=400)
@@ -282,29 +283,44 @@ async def classify_sugarcane(
 
     # 2) Search image->image
     hits = search_image_from_bytes(b, top_k=top_k)
-    if not hits:
-        return error_response("no_neighbors", "No neighbors found in vector store.", status_code=404)
 
-    # 3) Grade Prediction = majority vote weighted by similarity score
-    letter, confidence, by_grade = _aggregate_grade(hits)
-    if not letter:
-        return error_response("no_grade", "Payload 'grade' not found in stored vectors.", status_code=500)
+    classified = False
+    letter = None
+    confidence = 0.0
+    by_grade = {}
+    top1_score = 0.0
+    criteria_list = []
+    cmap = {}
+    explanation = None
+    meta = {"label": None, "meaning": None}
 
-    # 4) Confidence rule
-    top1_score = float(hits[0]["score"])
-    is_confident = (top1_score >= require_min_score)
+    if hits:
+        top1_score = float(hits[0]["score"])
+        # 3) Grade Prediction = majority vote weighted by similarity score
+        _letter, _confidence, _by_grade = _aggregate_grade(hits)
 
-    # 5) Criteria
-    criteria_list = _criteria_for(letter)
-    cmap = {c["label"]: c["value"] for c in criteria_list}
+        # 4) Keputusan: tebu atau bukan?
+        #    - ada letter
+        #    - top1_score >= threshold
+        #    - confidence agregat >= threshold
+        if _letter and top1_score >= require_min_score and _confidence >= require_min_confidence:
+            classified = True
+            letter = _letter
+            confidence = float(_confidence)
+            by_grade = _by_grade
 
-    # 6) LLM Explanation via OpenRouter (LangChain)
-    explanation = await explain_grade(letter, hits)
+            # 5) Criteria & label
+            criteria_list = _criteria_for(letter)
+            cmap = {c["label"]: c["value"] for c in criteria_list}
+            meta = GRADE_LABELS.get(letter, {"label": f"Grade {letter}", "meaning": ""})
 
-    # 7) Label
-    meta = GRADE_LABELS.get(letter, {"label": f"Grade {letter}", "meaning": ""})
+            # 6) LLM Explanation via OpenRouter (opsional; hanya jika terklasifikasi)
+            try:
+                explanation = await explain_grade(letter, hits)
+            except Exception:
+                explanation = None
 
-    # 8) Save file to MinIO & record to DB
+    # 7) Save file to MinIO & record to DB (baik tebu maupun bukan)
     object_name = f"reports/{uuid4()}_{file.filename}"
     try:
         upload_bytes(settings.minio_bucket, object_name, b, file.content_type)
@@ -321,15 +337,16 @@ async def classify_sugarcane(
             content_type=file.content_type,
             size=len(b),
 
-            grade=letter,
-            pol=cmap.get("Pol % (Sukrosa)"),
-            brix=cmap.get("Brix %"),
-            sugar_yield=cmap.get("Rendemen Gula"),
-            fiber=cmap.get("Serat"),
-            freshness=cmap.get("Kesegaran"),
-            cleanliness=cmap.get("Kebersihan"),
-            maturity=cmap.get("Kematangan"),
-            sugarcane_stalk=cmap.get("Batang"),
+            # === NULL if not classify ===
+            grade=letter if classified else None,
+            pol=cmap.get("Pol % (Sukrosa)") if classified else None,
+            brix=cmap.get("Brix %") if classified else None,
+            sugar_yield=cmap.get("Rendemen Gula") if classified else None,
+            fiber=cmap.get("Serat") if classified else None,
+            freshness=cmap.get("Kesegaran") if classified else None,
+            cleanliness=cmap.get("Kebersihan") if classified else None,
+            maturity=cmap.get("Kematangan") if classified else None,
+            sugarcane_stalk=cmap.get("Batang") if classified else None,
         )
         db.add(report)
         db.commit()
@@ -357,19 +374,20 @@ async def classify_sugarcane(
 
     # 9) Response
     data = {
+        "classified": bool(classified),
         "grade": {
             "letter": letter,
-            "label": meta["label"],
-            "meaning": meta["meaning"],
-            "confidence": round(float(confidence), 4),
-            "top1_score": round(float(top1_score), 4),
-            "is_confident": bool(is_confident),
+            "label": meta["label"] if classified else None,
+            "meaning": meta["meaning"] if classified else None,
+            "confidence": round(float(confidence), 4) if classified else None,
+            "top1_score": round(float(top1_score), 4) if hits else None,
+            "is_confident": bool(classified),
         },
-        "criteria": criteria_list,
+        "criteria": criteria_list if classified else [],
         "sop_table": {
             "columns": ["Kriteria", "Grade A (Bagus)", "Grade B (Sedang)", "Grade C (Rendah)"],
             "rows": [{"Kriteria": r["label"], "A": r["A"], "B": r["B"], "C": r["C"]} for r in SOP_TABLE],
-        },
+        } if classified else None,
         "neighbors": [
             {
                 "score": round(h["score"], 4),
@@ -380,18 +398,23 @@ async def classify_sugarcane(
                 "object_name": (h["payload"] or {}).get("object_name"),
                 "bucket": (h["payload"] or {}).get("bucket"),
             }
-            for h in hits
-        ],
-        "scores_by_grade": {k: round(v, 4) for k, v in by_grade.items()},
-        "llm_explanation": explanation,
+            for h in (hits or [])
+        ] if hits else [],
+        "scores_by_grade": ({k: round(v, 4) for k, v in by_grade.items()} if classified else {}),
+        "llm_explanation": explanation if classified else None,
         "report": {
             "id": str(report.id),
             "filename": report.filename,
             "grade": report.grade,
             "file_url": file_url,
         },
+        "reason": None if classified else (
+            "Image not identified as sugarcane (low similarity/confidence or no neighbors)."
+            if hits else "No neighbors found in vector store."
+        ),
     }
-    return ok_response(data=data, message="Image classified & saved successfully.")
+    message = "Image classified & saved successfully." if classified else "Image saved; not classified as sugarcane."
+    return ok_response(data=data, message=message)
 
 @router.post("/ingest-cctv/scan")
 def trigger_scan():
