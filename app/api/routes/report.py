@@ -6,7 +6,7 @@ from uuid import uuid4
 from datetime import datetime, timedelta
 from fastapi import APIRouter, Query, UploadFile, File
 from sqlalchemy import or_
-from celery import current_app
+from app.tasks.celery_app import celery_app
 
 from app.core.config import get_settings
 from app.db.session import SessionLocal
@@ -395,5 +395,10 @@ async def classify_sugarcane(
 
 @router.post("/ingest-cctv/scan")
 def trigger_scan():
-    current_app.send_task("app.tasks.cctv_tasks.scan_cctv_and_enqueue")
-    return ok_response(data={}, message="Scan enqueued")
+    try:
+        celery_app.send_task("app.tasks.cctv_tasks.scan_cctv_and_enqueue")
+        return ok_response(data={}, message="Scan enqueued")
+    
+    except Exception as e:
+        logger.error("Failed to enqueue scan task: %s", e)
+        return error_response("SCAN_ENQUEUE_ERROR", "Failed to enqueue scan task", status_code=500, description=f"Failed to enqueue scan task: {str(e)}")
