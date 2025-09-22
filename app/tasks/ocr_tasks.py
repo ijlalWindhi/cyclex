@@ -4,8 +4,6 @@ import logging
 from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
 
-from celery import Celery
-from sqlalchemy.orm import Session
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from psycopg.errors import Error as PsycopgError
 
@@ -19,6 +17,7 @@ from app.services.parser import canonical_text
 from app.services.vectorstore import upsert_text, upsert_image_from_bytes
 from app.services.storage import upload_bytes
 from app.services.image_tuning import tune_for_vision
+from app.tasks.celery_app import celery_app
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
@@ -26,28 +25,6 @@ logger = logging.getLogger(__name__)
 # -------------------------
 # Celery app (queue: ocr)
 # -------------------------
-celery_app = Celery("ocr")
-celery_app.conf.update(
-    broker_url=settings.celery_broker,
-    result_backend=settings.celery_backend,
-    task_default_queue="ocr",
-    worker_prefetch_multiplier=1,
-    task_acks_late=True,
-    broker_connection_retry_on_startup=True,
-    task_serializer="json",
-    accept_content=["json"],
-    result_serializer="json",
-    task_time_limit=360,
-    task_soft_time_limit=300,
-    worker_concurrency=1,
-    worker_max_tasks_per_child=10,
-)
-
-
-def _get_db() -> Session:
-    return SessionLocal()
-
-
 def _extract_individual_fields(fields: dict) -> dict:
     """Extract individual fields from the OCR fields dictionary"""
     extracted = {}

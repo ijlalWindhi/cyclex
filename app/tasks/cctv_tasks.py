@@ -4,7 +4,6 @@ import logging, asyncio
 from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
 
-from celery import Celery
 from celery.schedules import crontab
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from psycopg.errors import Error as PsycopgError
@@ -17,6 +16,7 @@ from app.services.storage import list_objects, get_object_bytes_with_meta
 from app.services.vectorstore import search_image_from_bytes, _embed_image_from_bytes
 from app.services.llm import explain_grade
 from app.utils.grading import _aggregate_grade, _criteria_for
+from app.tasks.celery_app import celery_app
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
@@ -24,26 +24,7 @@ logger = logging.getLogger(__name__)
 # -------------------------
 # Celery app (queue: cctv)
 # -------------------------
-celery_app = Celery("cctv")
-celery_app.conf.update(
-    broker_url=settings.celery_broker,
-    result_backend=settings.celery_backend,
-    task_default_queue="cctv",
-    worker_prefetch_multiplier=1,
-    task_acks_late=True,
-    broker_connection_retry_on_startup=True,
-    task_serializer="json",
-    accept_content=["json"],
-    result_serializer="json",
-    task_time_limit=360,
-    task_soft_time_limit=300,
-    worker_concurrency=1,
-    worker_max_tasks_per_child=10,
-    timezone="Asia/Jakarta",
-    enable_utc=False,
-)
-
-# ---- Beat schedule: tiap 01:00 WIB panggil scanner
+# ---- Beat schedule: every 01:00 WIB call scanner
 celery_app.conf.beat_schedule = {
     "ingest-cctv-daily-1am": {
         "task": "app.tasks.cctv_tasks.scan_cctv_and_enqueue",
@@ -239,6 +220,6 @@ def classify_cctv_object(self, object_name: str) -> dict:
         "report_id": report_id,
         "grade": letter,
         "confidence": round(float(confidence), 4),
-        "top1_score": round(top1_score, 4),
+        "top1_score": round(float(top1_score), 4),
         "is_confident": bool(is_confident),
     }
