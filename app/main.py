@@ -2,7 +2,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import get_settings
 from app.db.session import init_db
-from app.api.routes import auth, user, upload, file_management, report
+from app.api.routes import auth, user, upload, file_management, report, dashboard
 from app.services.storage import test_minio_connection
 from app.utils.logger import setup_logging, get_logger
 
@@ -34,6 +34,7 @@ def on_startup():
 app.include_router(upload.router, prefix=API_V1_PREFIX)
 app.include_router(file_management.router, prefix=API_V1_PREFIX)
 app.include_router(report.router, prefix=API_V1_PREFIX)
+app.include_router(dashboard.router, prefix=API_V1_PREFIX)
 app.include_router(auth.router, prefix=API_V1_PREFIX)
 app.include_router(user.router, prefix=API_V1_PREFIX)
 

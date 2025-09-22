@@ -1,0 +1,107 @@
+from typing import List, Dict
+from datetime import datetime
+from fastapi import APIRouter, Query
+from sqlalchemy import func, case, or_, extract, Integer, cast
+
+from app.db.session import SessionLocal
+from app.db import models
+from app.utils.http import ok_response, error_response
+from app.utils.logger import get_logger
+
+logger = get_logger(__name__)
+router = APIRouter(prefix="/dashboard", tags=["dashboard"])
+
+MONTH_NAMES = [
+    None,
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December"
+]
+
+@router.get("/sugar-yield")
+def sugar_yield(
+    year: int = Query(default=datetime.now().year, description="Tahun untuk agregasi (YYYY)")
+):
+    """
+    category:
+    - a: sugar_yield >= 9
+    - b: 7 <= sugar_yield < 9
+    - c: sugar_yield < 7
+    """
+    db = SessionLocal()
+    try:
+        created_at = models.Report.created_at
+        sy = func.trim(func.lower(models.Report.sugar_yield))
+
+        # A (≥ 9%)
+        a_match = or_(
+            sy.ilike("≥ 9%"), sy.ilike("≥9%"),
+            sy.ilike(">= 9%"), sy.ilike(">=9%"),
+            sy.ilike("≥ 9"), sy.ilike(">= 9"),
+        )
+        # B (7 – 9%)
+        b_match = or_(
+            sy.ilike("7 – 9%"), sy.ilike("7–9%"),
+            sy.ilike("7 - 9%"), sy.ilike("7-9%"),
+            sy.ilike("7 – 9"),  sy.ilike("7-9"),
+        )
+        # C (< 7%)
+        c_match = or_(
+            sy.ilike("< 7%"), sy.ilike("<7%"),
+            sy.ilike("<= 7%"), sy.ilike("<=7%"),
+            sy.ilike("< 7"), sy.ilike("<= 7"),
+        )
+
+        a_case = case((a_match, 1), else_=0)
+        b_case = case((b_match, 1), else_=0)
+        c_case = case((c_match, 1), else_=0)
+
+        month_expr = cast(extract("month", created_at), Integer)
+
+        q = (
+            db.query(
+                month_expr.label("month"),
+                func.sum(a_case).label("a_count"),
+                func.sum(b_case).label("b_count"),
+                func.sum(c_case).label("c_count"),
+            )
+            .filter(
+                created_at.isnot(None),
+                extract("year", created_at) == year,
+                models.Report.sugar_yield.isnot(None),
+            )
+            .group_by(month_expr)
+            .order_by(month_expr.asc())
+        )
+
+        rows = q.all()
+
+        per_month: Dict[int, Dict[str, int]] = {
+            int(r.month): {"a": int(r.a_count or 0), "b": int(r.b_count or 0), "c": int(r.c_count or 0)}
+            for r in rows
+        }
+
+        chart_data: List[Dict[str, int]] = []
+        for m in range(1, 13):
+            bucket = per_month.get(m, {"a": 0, "b": 0, "c": 0})
+            chart_data.append({
+                "month": MONTH_NAMES[m],
+                "a": bucket["a"],
+                "b": bucket["b"],
+                "c": bucket["c"],
+            })
+
+        return ok_response(
+            data=chart_data,
+            message=f"Sugar yield monthly (year={year}) retrieved successfully"
+        )
+
+    except Exception as e:
+        logger.error("Failed to aggregate sugar yield monthly: %s", e)
+        return error_response(
+            "SUGAR_YIELD_MONTHLY_ERROR",
+            "Failed to aggregate sugar yield monthly",
+            status_code=500,
+            description=str(e),
+        )
+    finally:
+        db.close()
