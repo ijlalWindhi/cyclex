@@ -99,6 +99,109 @@ spec:
       imagePullSecrets:
         - name: cred-cyclex
 
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: appname-cctv-worker-1
+  namespace: projectname
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: appname-cctv-worker-1
+  template:
+    metadata:
+      labels:
+        app: appname-cctv-worker-1
+    spec:
+      containers:
+        - name: appname-cctv-worker-1
+          image: userdocker/cyclex-sgn/appname:tagging
+          ports:
+            - name: tcp
+              containerPort: 8000
+              protocol: TCP
+          command:
+            - "/bin/sh"
+            - "-lc"
+            - "celery -A app.tasks.celery_app.celery_app worker -Q ocr -l INFO -c 1 --prefetch-multiplier=1 --pool=solo --hostname=ocr@%h"
+          envFrom:
+            - configMapRef:
+                name: be-cyclex-env
+      hostAliases:
+        - ip: "103.147.3.195"
+          hostnames:
+            - "minio.jesica.id"
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values:
+                    -  izy2l01ss5kkkngtp6lfuhz
+      dnsConfig:
+        nameservers:
+          - 8.8.8.8
+          - 8.8.4.4
+      imagePullSecrets:
+        - name: cred-cyclex
+
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: appname-cctv-beat-1
+  namespace: projectname
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: appname-cctv-beat-1
+  template:
+    metadata:
+      labels:
+        app: appname-cctv-beat-1
+    spec:
+      containers:
+        - name: appname-cctv-beat-1
+          image: userdocker/cyclex-sgn/appname:tagging
+          ports:
+            - name: tcp
+              containerPort: 8000
+              protocol: TCP
+          command:
+            - "/bin/sh"
+            - "-lc"
+            - "celery -A app.tasks.celery_app.celery_app beat -l INFO"
+          envFrom:
+            - configMapRef:
+                name: be-cyclex-env
+      hostAliases:
+        - ip: "103.147.3.195"
+          hostnames:
+            - "minio.jesica.id"
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values:
+                    -  izy2l01ss5kkkngtp6lfuhz
+      dnsConfig:
+        nameservers:
+          - 8.8.8.8
+          - 8.8.4.4
+      imagePullSecrets:
+        - name: cred-cyclex
+
+      
 ---
 apiVersion: v1
 kind: Service
