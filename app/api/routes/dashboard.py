@@ -1,4 +1,4 @@
-from typing import List, Dict
+from typing import List, Dict, Union
 from datetime import datetime
 from fastapi import APIRouter, Query
 from sqlalchemy import func, case, or_, extract, Integer, cast
@@ -80,8 +80,9 @@ def sugar_yield(
             for r in rows
         }
 
+        current_month = datetime.now().month
         chart_data: List[Dict[str, int]] = []
-        for m in range(1, 13):
+        for m in range(1, current_month + 1):
             bucket = per_month.get(m, {"a": 0, "b": 0, "c": 0})
             chart_data.append({
                 "month": MONTH_NAMES[m],
@@ -92,7 +93,7 @@ def sugar_yield(
 
         return ok_response(
             data=chart_data,
-            message=f"Sugar yield monthly (year={year}) retrieved successfully"
+            message=f"Sugar yield monthly (year={year}, until month={current_month}) retrieved successfully"
         )
 
     except Exception as e:
@@ -100,6 +101,56 @@ def sugar_yield(
         return error_response(
             "SUGAR_YIELD_MONTHLY_ERROR",
             "Failed to aggregate sugar yield monthly",
+            status_code=500,
+            description=str(e),
+        )
+    finally:
+        db.close()
+
+
+@router.get("/grade-summary")
+def grade_summary(
+    month: int = Query(default=datetime.now().month, ge=1, le=12, description="Filter bulan (1-12) berdasarkan created_at)")
+):
+    db = SessionLocal()
+    try:
+        created_at = models.Report.created_at
+        norm_grade = func.lower(func.trim(models.Report.grade))
+
+        q = (
+            db.query(
+                norm_grade.label("g"),
+                func.count().label("total")
+            )
+            .filter(models.Report.grade.isnot(None))
+            .filter(norm_grade.in_(["a", "b", "c"]))
+            .filter(extract("month", created_at) == month)
+            .group_by(norm_grade)
+        )
+
+        rows = q.all()
+
+        agg: Dict[str, int] = {"a": 0, "b": 0, "c": 0}
+        for g, total in rows:
+            if g in agg:
+                agg[g] = int(total or 0)
+
+        chart_data: List[Dict[str, Union[str, int]]] = [
+            {"grade": "a", "total": agg["a"]},
+            {"grade": "b", "total": agg["b"]},
+            {"grade": "c", "total": agg["c"]},
+        ]
+
+        return ok_response(
+            data=chart_data,
+            message=f"Grade summary (month={month}) retrieved successfully"
+        )
+
+    except Exception as e:
+        logger.error("Failed to aggregate grade summary: %s", e)
+        return error_response(
+            "GRADE_SUMMARY_ERROR",
+            "Failed to aggregate grade summary",
             status_code=500,
             description=str(e),
         )
