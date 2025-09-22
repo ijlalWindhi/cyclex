@@ -1,5 +1,8 @@
 from fastapi import APIRouter, UploadFile, File
 from uuid import uuid4
+import hashlib
+from io import BytesIO
+from PIL import Image
 
 from app.core.config import get_settings
 from app.schemas.schemas import UploadResponse, JobStatus
@@ -21,7 +24,18 @@ async def upload_image(file: UploadFile = File(...)):
         content = await file.read()
         if not content:
             return error_response("EMPTY_FILE", "Uploaded file is empty", status_code=400)
-        
+
+        # --- calculate checksum & dimension ---
+        checksum = hashlib.sha256(content).hexdigest()
+        width = height = None
+        if (file.content_type or "").startswith("image/"):
+            try:
+                with Image.open(BytesIO(content)) as img:
+                    img.load()
+                    width, height = img.size
+            except Exception:
+                width = height = None
+
         object_name = f"knowledge/{uuid4()}_{file.filename}"
         
         # Upload to storage
@@ -33,7 +47,10 @@ async def upload_image(file: UploadFile = File(...)):
             object_name=object_name, 
             filename=file.filename, 
             content_type=file.content_type, 
-            size=len(content)
+            size=len(content),
+            checksum=checksum,
+            width=width,
+            height=height,
         )
         db.add(f)
         db.commit()
