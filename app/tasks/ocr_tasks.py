@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import logging
+import logging, asyncio
 from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
 
@@ -18,6 +18,7 @@ from app.services.vectorstore import upsert_text, upsert_image_from_bytes
 from app.services.storage import upload_bytes
 from app.services.image_tuning import tune_for_vision
 from app.tasks.celery_app import celery_app
+from app.services.llm import extract_overlay_fields
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
@@ -51,6 +52,30 @@ def _extract_individual_fields(fields: dict) -> dict:
     
     return extracted
 
+def _merge_fields_use_llm_when_diff(ocr: dict, llm: dict) -> dict:
+    """
+    Gabungkan hasil OCR dan LLM. Untuk setiap field target, jika nilai LLM non-kosong
+    dan berbeda dengan OCR, pakai nilai LLM. Selain itu biarkan OCR apa adanya.
+    Field target mengikuti skema pipeline OCR.
+    """
+    if not llm:
+        return ocr
+
+    merged = dict(ocr)  # copy
+    keys = ["license_plate", "grade_letter", "grade_code", "grade", "spta", "block_name", "block_code", "timestamp_raw"]
+
+    for k in keys:
+        v_ocr = (ocr.get(k) or "").strip() if isinstance(ocr.get(k), str) else (ocr.get(k) or "")
+        v_llm = (llm.get(k) or "").strip() if isinstance(llm.get(k), str) else (llm.get(k) or "")
+        if v_llm and v_llm != v_ocr:
+            logger.info("OCR reconcile: override %s | ocr='%s' -> llm='%s'", k, v_ocr, v_llm)
+            merged[k] = v_llm
+
+    # konsistensi: grade = grade_letter
+    if merged.get("grade_letter") and merged.get("grade") != merged.get("grade_letter"):
+        merged["grade"] = merged["grade_letter"]
+
+    return merged
 
 @contextmanager
 def _db_session():
@@ -105,6 +130,18 @@ def process_job(self, job_id: str) -> dict:
     # === Fase 2: operasi berat di luar transaksi ===
     img_bytes = get_object_bytes(bucket, object_name)
     fields, raw_text = read_overlay_fields(img_bytes)
+    img_bytes = get_object_bytes(bucket, object_name)
+    fields, raw_text = read_overlay_fields(img_bytes)
+
+    try:
+        llm_fields = asyncio.run(extract_overlay_fields(img_bytes, content_type="image/jpeg"))
+    except Exception as e:
+        llm_fields = None
+        logger.warning("LLM overlay extract failed: %s", e)
+
+    if llm_fields:
+        fields = _merge_fields_use_llm_when_diff(fields, llm_fields)
+
     individual_fields = _extract_individual_fields(fields)
 
     tuned_bytes = None

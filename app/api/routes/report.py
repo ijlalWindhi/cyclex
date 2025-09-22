@@ -4,6 +4,7 @@ import math
 from typing import Optional, List
 from uuid import uuid4
 from datetime import datetime, timedelta
+from app.utils.classify import decide_classification
 from fastapi import APIRouter, Query, UploadFile, File
 from sqlalchemy import or_
 from app.tasks.celery_app import celery_app
@@ -13,7 +14,7 @@ from app.db.session import SessionLocal
 from app.db import models
 from app.services.storage import presigned_get, upload_bytes
 from app.services.vectorstore import search_image_from_bytes, _embed_image_from_bytes
-from app.services.llm import explain_grade
+from app.services.llm import explain_grade, judge_is_sugarcane, choose_grade
 from app.utils.logger import get_logger
 from app.utils.http import ok_response, error_response
 from app.utils.format import (
@@ -279,51 +280,62 @@ async def classify_sugarcane(
         return error_response("invalid_file", "Please upload image (image/*).", status_code=400)
     b = await file.read()
 
-    # 1) Embed local (sanity check)
     vec = _embed_image_from_bytes(b)
     if vec.shape != (512,):
         return error_response("embedder_error", f"Embedder returned dimensions {vec.shape}, please ensure CLIP 512-dim.", status_code=500)
-
-    # 2) Search image->image
     hits = search_image_from_bytes(b, top_k=top_k)
 
-    classified = False
-    letter = None
-    confidence = 0.0
-    by_grade = {}
-    top1_score = 0.0
-    criteria_list = []
-    cmap = {}
+    info = decide_classification(
+        hits,
+        require_min_score=require_min_score,
+        require_min_confidence=require_min_confidence,
+    )
+
+    classified = bool(info["classified"])
+    letter = info["letter"]
+    confidence = float(info["confidence"] or 0.0)
+    by_grade = info["by_grade"] or {}
+    top1_score = float(info["top1_score"] or 0.0)
+    criteria_list = info["criteria_list"] or []
+    cmap = info["cmap"] or {}
+    meta = info["meta"] or {"label": None, "meaning": None}
     explanation = None
-    meta = {"label": None, "meaning": None}
 
-    if hits:
-        top1_score = float(hits[0]["score"])
-        # 3) Grade Prediction = majority vote weighted by similarity score
-        _letter, _confidence, _by_grade = _aggregate_grade(hits)
+    # === LLM gate: bila belum terklasifikasi oleh vektor, minta keputusan ke model vision OpenRouter ===
+    if not classified:
+        try:
+            verdict = await judge_is_sugarcane(b, file.content_type or "image/jpeg")
+            if verdict is not None:
+                is_cane, llm_reason = verdict
+                if is_cane:
+                    # Tandai sebagai sugarcane (tanpa grade). Kolom mutu tetap NULL saat insert DB.
+                    classified = True
+                    logger.info("LLM gate: classified as sugarcane (no grade). reason=%s", llm_reason)
+        except Exception as e:
+            logger.warning("LLM gate failed, skip: %s", e)
 
-        # 4) Keputusan: tebu atau bukan?
-        #    - ada letter
-        #    - top1_score >= threshold
-        #    - confidence agregat >= threshold
-        if _letter and top1_score >= require_min_score and _confidence >= require_min_confidence:
-            classified = True
-            letter = _letter
-            confidence = float(_confidence)
-            by_grade = _by_grade
+    if classified and not letter:
+        try:
+            choose = await choose_grade(b, file.content_type or "image/jpeg")
+        except Exception:
+            choose = None
 
-            # 5) Criteria & label
+        if choose:
+            letter, llm_reason = choose
+            # Isi criteria langsung dari SOP_TABLE supaya 100% konsisten
             criteria_list = _criteria_for(letter)
             cmap = {c["label"]: c["value"] for c in criteria_list}
             meta = GRADE_LABELS.get(letter, {"label": f"Grade {letter}", "meaning": ""})
+            # simpan reason ke explanation jika belum ada
+            if not explanation:
+                explanation = llm_reason
 
-            # 6) LLM Explanation via OpenRouter (opsional; hanya jika terklasifikasi)
-            try:
-                explanation = await explain_grade(letter, hits)
-            except Exception:
-                explanation = None
+    if classified and letter:
+        try:
+            explanation = await explain_grade(letter, hits)
+        except Exception:
+            explanation = None
 
-    # 7) Save file to MinIO & record to DB (baik tebu maupun bukan)
     object_name = f"reports/{uuid4()}_{file.filename}"
     try:
         upload_bytes(settings.minio_bucket, object_name, b, file.content_type)
@@ -341,17 +353,17 @@ async def classify_sugarcane(
             size=len(b),
 
             # === NULL if not classify ===
-            grade=letter if classified else None,
-            pol=cmap.get("Pol % (Sukrosa)") if classified else None,
-            brix=cmap.get("Brix %") if classified else None,
-            sugar_yield=cmap.get("Rendemen Gula") if classified else None,
-            fiber=cmap.get("Serat") if classified else None,
-            freshness=cmap.get("Kesegaran") if classified else None,
-            cleanliness=cmap.get("Kebersihan") if classified else None,
-            maturity=cmap.get("Kematangan") if classified else None,
-            sugarcane_stalk=cmap.get("Batang") if classified else None,
+            grade=letter if classified and letter else None,
+            pol=cmap.get("Pol % (Sukrosa)") if classified and letter else None,
+            brix=cmap.get("Brix %") if classified and letter else None,
+            sugar_yield=cmap.get("Rendemen Gula") if classified and letter else None,
+            fiber=cmap.get("Serat") if classified and letter else None,
+            freshness=cmap.get("Kesegaran") if classified and letter else None,
+            cleanliness=cmap.get("Kebersihan") if classified and letter else None,
+            maturity=cmap.get("Kematangan") if classified and letter else None,
+            sugarcane_stalk=cmap.get("Batang") if classified and letter else None,
             classified=bool(classified),
-            llm_explanation=explanation if classified else None,
+            llm_explanation=explanation if (classified and letter and explanation) else None,
         )
         db.add(report)
         db.commit()
@@ -377,22 +389,21 @@ async def classify_sugarcane(
     finally:
         db.close()
 
-    # 9) Response
     data = {
         "classified": bool(classified),
         "grade": {
             "letter": letter,
-            "label": meta["label"] if classified else None,
-            "meaning": meta["meaning"] if classified else None,
-            "confidence": round(float(confidence), 4) if classified else None,
+            "label": meta["label"] if (classified and letter) else None,
+            "meaning": meta["meaning"] if (classified and letter) else None,
+            "confidence": round(float(confidence), 4) if (classified and letter) else None,
             "top1_score": round(float(top1_score), 4) if hits else None,
-            "is_confident": bool(classified),
+            "is_confident": bool(classified and letter),
         },
-        "criteria": criteria_list if classified else [],
+        "criteria": criteria_list if (classified and letter) else [],
         "sop_table": {
             "columns": ["Kriteria", "Grade A (Bagus)", "Grade B (Sedang)", "Grade C (Rendah)"],
             "rows": [{"Kriteria": r["label"], "A": r["A"], "B": r["B"], "C": r["C"]} for r in SOP_TABLE],
-        } if classified else None,
+        } if (classified and letter) else None,
         "neighbors": [
             {
                 "score": round(h["score"], 4),
@@ -405,8 +416,8 @@ async def classify_sugarcane(
             }
             for h in (hits or [])
         ] if hits else [],
-        "scores_by_grade": ({k: round(v, 4) for k, v in by_grade.items()} if classified else {}),
-        "llm_explanation": explanation if classified else None,
+        "scores_by_grade": ({k: round(v, 4) for k, v in by_grade.items()} if (classified and letter) else {}),
+        "llm_explanation": explanation if (classified and letter) else None,
         "report": {
             "id": str(report.id),
             "filename": report.filename,
@@ -418,7 +429,10 @@ async def classify_sugarcane(
             if hits else "No neighbors found in vector store."
         ),
     }
-    message = "Image classified & saved successfully." if classified else "Image saved; not classified as sugarcane."
+    message = "Image classified & saved successfully." if (classified and letter) else (
+        "Image saved; identified as sugarcane (no grade yet)." if classified else
+        "Image saved; not classified as sugarcane."
+    )
     return ok_response(data=data, message=message)
 
 @router.post("/ingest-cctv/scan")

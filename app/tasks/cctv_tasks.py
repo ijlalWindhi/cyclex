@@ -15,16 +15,12 @@ from app.db import models
 from app.services.storage import list_objects, get_object_bytes_with_meta
 from app.services.vectorstore import search_image_from_bytes, _embed_image_from_bytes
 from app.services.llm import explain_grade
-from app.utils.grading import _aggregate_grade, _criteria_for
 from app.tasks.celery_app import celery_app
+from app.utils.classify import decide_classification
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
 
-# -------------------------
-# Celery app (queue: cctv)
-# -------------------------
-# ---- Beat schedule: every 01:00 WIB call scanner
 celery_app.conf.beat_schedule = {
     "ingest-cctv-daily-1am": {
         "task": "app.tasks.cctv_tasks.scan_cctv_and_enqueue",
@@ -36,9 +32,6 @@ celery_app.conf.beat_schedule = {
 CCTV_BUCKET = getattr(settings, "cctv_bucket", settings.minio_bucket)
 CCTV_PREFIX = getattr(settings, "cctv_prefix", "cctv/")
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
-
-def _now_wib():
-    return datetime.now(timezone(timedelta(hours=7)))
 
 def _is_image_key(key: str) -> bool:
     return key.lower().endswith(IMAGE_EXTS)
@@ -77,11 +70,9 @@ def _save_processed(status: str, object_name: str, *, etag: str=None, content_ty
         db.add(pf)
 
 def _explain_grade_sync(letter, hits) -> str | None:
-    # jalankan fungsi async explain_grade sebagai sinkron
     try:
         return asyncio.run(explain_grade(letter, hits))
     except RuntimeError:
-        # jika sudah ada event loop (kasus tertentu), fallback tanpa explanation
         logger.warning("explain_grade skipped due to running loop")
         return None
     except Exception as e:
@@ -105,7 +96,6 @@ def scan_cctv_and_enqueue(self, limit: int = 500) -> dict:
         for key, meta in objects:
             if not _is_image_key(key):
                 continue
-            # cek sudah pernah diproses?
             exists_q = db.query(models.ProcessedFile.id).filter(
                 models.ProcessedFile.bucket == CCTV_BUCKET,
                 models.ProcessedFile.object_name == key
@@ -127,14 +117,11 @@ def scan_cctv_and_enqueue(self, limit: int = 500) -> dict:
     retry_jitter=True,
 )
 def classify_cctv_object(self, object_name: str) -> dict:
-    """
-    Pipeline mirip /classify-sugarcane (tanpa upload ulang). Hasil disimpan ke Report
-    dan jejak ProcessedFile dibuat agar idempotent.
-    """
     top_k = 5
     require_min_score = 0.90
+    require_min_confidence = 0.50
 
-    # Ambil bytes + meta
+    # 1) Ambil bytes + meta
     try:
         b, meta = get_object_bytes_with_meta(CCTV_BUCKET, object_name)
         content_type = meta.get("content_type") or "image/jpeg"
@@ -146,37 +133,37 @@ def classify_cctv_object(self, object_name: str) -> dict:
         logger.exception("[CCTV:CLASSIFY] get_object_bytes failed: %s", e)
         return {"status": "failed", "error": str(e)}
 
-    # Embed sanity check
+    # 2) Embed sanity check
     vec = _embed_image_from_bytes(b)
     if tuple(getattr(vec, "shape", ())) != (512,):
         msg = f"Embedder returned dimensions {getattr(vec, 'shape', None)}"
         _save_processed("failed", object_name, etag=etag, content_type=content_type, size=size, error=msg)
         return {"status": "failed", "error": msg}
 
-    # Search neighbors
+    # 3) Search neighbors
     hits = search_image_from_bytes(b, top_k=top_k)
-    if not hits:
-        _save_processed("failed", object_name, etag=etag, content_type=content_type, size=size, error="no_neighbors")
-        return {"status": "failed", "error": "no_neighbors"}
 
-    # Aggregate grade
-    letter, confidence, by_grade = _aggregate_grade(hits)
-    if not letter:
-        _save_processed("failed", object_name, etag=etag, content_type=content_type, size=size, error="no_grade")
-        return {"status": "failed", "error": "no_grade"}
+    # 4) Keputusan klasifikasi (pakai helper yang sama)
+    info = decide_classification(
+        hits,
+        require_min_score=require_min_score,
+        require_min_confidence=require_min_confidence,
+    )
 
-    top1_score = float(hits[0]["score"])
-    is_confident = (top1_score >= require_min_score)
+    classified = bool(info["classified"])
+    letter = info["letter"]
+    confidence = float(info["confidence"] or 0.0)
+    by_grade = info["by_grade"] or {}
+    top1_score = float(info["top1_score"] or 0.0)
+    criteria_list = info["criteria_list"] or []
+    cmap = info["cmap"] or {}
+    explanation = None
 
-    # Criteria + (opsional) LLM explanation
-    criteria_list = _criteria_for(letter)
-    cmap = {c["label"]: c["value"] for c in criteria_list}
-    try:
-        explanation = _explain_grade_sync(letter, hits)  # tidak disimpan, tapi bisa dipakai kalau mau
-    except Exception:
-        explanation = None
+    # 5) LLM explanation (opsional, hanya jika terklasifikasi)
+    if classified and letter:
+        explanation = _explain_grade_sync(letter, hits)
 
-    # Simpan Report + jejak ProcessedFile
+    # 6) Simpan Report + jejak ProcessedFile (NULL jika tidak terklasifikasi)
     report_id = None
     try:
         with _db_session() as db:
@@ -186,18 +173,21 @@ def classify_cctv_object(self, object_name: str) -> dict:
                 filename=filename,
                 content_type=content_type,
                 size=size,
-                grade=letter,
-                pol=cmap.get("Pol % (Sukrosa)"),
-                brix=cmap.get("Brix %"),
-                sugar_yield=cmap.get("Rendemen Gula"),
-                fiber=cmap.get("Serat"),
-                freshness=cmap.get("Kesegaran"),
-                cleanliness=cmap.get("Kebersihan"),
-                maturity=cmap.get("Kematangan"),
-                sugarcane_stalk=cmap.get("Batang"),
+
+                grade=letter if classified else None,
+                pol=cmap.get("Pol % (Sukrosa)") if classified else None,
+                brix=cmap.get("Brix %") if classified else None,
+                sugar_yield=cmap.get("Rendemen Gula") if classified else None,
+                fiber=cmap.get("Serat") if classified else None,
+                freshness=cmap.get("Kesegaran") if classified else None,
+                cleanliness=cmap.get("Kebersihan") if classified else None,
+                maturity=cmap.get("Kematangan") if classified else None,
+                sugarcane_stalk=cmap.get("Batang") if classified else None,
+                classified=classified,
+                llm_explanation=explanation if classified else None,
             )
             db.add(report)
-        # ambil id-nya dalam sesi terpisah (aman seperti pola OCR)
+
         with _db_session() as db:
             last = (
                 db.query(models.Report)
@@ -218,8 +208,10 @@ def classify_cctv_object(self, object_name: str) -> dict:
     return {
         "status": "ok",
         "report_id": report_id,
+        "classified": classified,
         "grade": letter,
-        "confidence": round(float(confidence), 4),
-        "top1_score": round(float(top1_score), 4),
-        "is_confident": bool(is_confident),
+        "confidence": round(confidence, 4) if classified else None,
+        "top1_score": round(top1_score, 4) if hits else None,
+        "scores_by_grade": {k: round(v, 4) for k, v in by_grade.items()} if classified else {},
+        "reason": None if classified else info["reason"],
     }
