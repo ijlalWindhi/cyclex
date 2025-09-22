@@ -16,7 +16,7 @@ from app.db import models
 from app.services.storage import list_objects, get_object_bytes_with_meta
 from app.services.vectorstore import search_image_from_bytes, _embed_image_from_bytes
 from app.services.llm import explain_grade
-from app.api.routes.report import _aggregate_grade, _criteria_for
+from app.utils.grading import _aggregate_grade, _criteria_for
 
 settings = get_settings()
 logger = logging.getLogger(__name__)

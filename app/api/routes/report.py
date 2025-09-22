@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import math
-from typing import Optional, Dict, List, Tuple
+from typing import Optional, List
 from uuid import uuid4
 from datetime import datetime, timedelta
-
 from fastapi import APIRouter, Query, UploadFile, File
 from sqlalchemy import or_
+from celery import current_app
 
 from app.core.config import get_settings
 from app.db.session import SessionLocal
@@ -16,55 +16,20 @@ from app.services.vectorstore import search_image_from_bytes, _embed_image_from_
 from app.services.llm import explain_grade
 from app.utils.logger import get_logger
 from app.utils.http import ok_response, error_response
-from app.tasks.cctv_tasks import scan_cctv_and_enqueue
 from app.utils.format import (
     format_size,
+)
+from app.utils.grading import (
+    SOP_TABLE,
+    GRADE_LABELS,
+    _criteria_for,
+    _aggregate_grade,
 )
 from app.schemas.schemas import ReportListItem, ReportDetailResponse
 
 logger = get_logger(__name__)
 settings = get_settings()
 router = APIRouter(prefix="/report", tags=["report"])
-
-SOP_TABLE = [
-    {"label": "Pol % (Sukrosa)", "A": "≥ 12%",            "B": "10 – 12%",                       "C": "< 10%"},
-    {"label": "Brix %",           "A": "≥ 18%",            "B": "16 – 18%",                       "C": "< 16%"},
-    {"label": "Rendemen Gula",    "A": "≥ 9%",             "B": "7 – 9%",                         "C": "< 7%"},
-    {"label": "Serat",            "A": "12 – 14% (ideal)", "B": "14 – 16%",                       "C": "> 16%"},
-    {"label": "Kesegaran",        "A": "Digiling ≤ 24 jam setelah panen",
-                                   "B": "24 – 48 jam setelah panen",                               "C": "> 48 jam (layu/fermentasi)"},
-    {"label": "Kebersihan",       "A": "Bersih, tanpa daun & tanah",
-                                   "B": "Ada sedikit daun & tanah",                                "C": "Banyak kotoran (tanah, akar, daun)"},
-    {"label": "Kematangan",       "A": "Panen optimal (10–12 bulan)",
-                                   "B": "Sedikit muda/tua",                                        "C": "Terlalu muda / terlalu tua"},
-    {"label": "Batang",           "A": "Besar, padat, berisi", "B": "Sedang",                      "C": "Kecil, kurus"},
-]
-
-GRADE_LABELS = {
-    "A": {"label": "Grade A", "meaning": "Bagus"},
-    "B": {"label": "Grade B", "meaning": "Sedang"},
-    "C": {"label": "Grade C", "meaning": "Rendah"},
-}
-
-def _criteria_for(letter: str):
-    letter = letter if letter in ("A", "B", "C") else "C"
-    return [{"label": r["label"], "value": r[letter]} for r in SOP_TABLE]
-
-def _aggregate_grade(hits: List[dict]) -> Tuple[str, float, Dict[str, float]]:
-    by_grade: Dict[str, float] = {}
-    total = 0.0
-    for h in hits:
-        g = (h.get("payload", {}) or {}).get("grade")
-        s = float(h.get("score") or 0.0)
-        if not g:
-            continue
-        by_grade[g] = by_grade.get(g, 0.0) + s
-        total += s
-    if not by_grade:
-        return "", 0.0, {}
-    letter = max(by_grade.items(), key=lambda x: x[1])[0]
-    confidence = (by_grade[letter] / total) if total > 0 else 0.0
-    return letter, float(confidence), by_grade
 
 @router.get("/list")
 def list_reports(
@@ -430,5 +395,5 @@ async def classify_sugarcane(
 
 @router.post("/ingest-cctv/scan")
 def trigger_scan():
-    res = scan_cctv_and_enqueue.delay()
-    return ok_response(data={"task_id": res.id}, message="Scan enqueued")
+    current_app.send_task("app.tasks.cctv_tasks.scan_cctv_and_enqueue")
+    return ok_response(data={}, message="Scan enqueued")
