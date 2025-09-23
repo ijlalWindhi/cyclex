@@ -14,7 +14,8 @@ from app.db import models
 
 from app.services.storage import list_objects, get_object_bytes_with_meta
 from app.services.vectorstore import search_image_from_bytes, _embed_image_from_bytes
-from app.services.llm import explain_grade
+from app.services.llm import explain_grade, judge_is_sugarcane, choose_grade
+from app.utils.grading import _criteria_for, GRADE_LABELS
 from app.tasks.celery_app import celery_app
 from app.utils.classify import decide_classification
 
@@ -78,6 +79,22 @@ def _explain_grade_sync(letter, hits) -> str | None:
     except Exception as e:
         logger.exception("explain_grade failed: %s", e)
         return None
+
+def _run_async(coro_func, *args, **kwargs):
+    """
+    Jalankan coroutine (fungsi async) secara sinkron di Celery worker.
+    Aman dipakai untuk judge_is_sugarcane / choose_grade / explain_grade.
+    """
+    try:
+        return asyncio.run(coro_func(*args, **kwargs))
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        try:
+            asyncio.set_event_loop(loop)
+            return loop.run_until_complete(coro_func(*args, **kwargs))
+        finally:
+            asyncio.set_event_loop(None)
+            loop.close()
 
 @celery_app.task(
     name="app.tasks.cctv_tasks.scan_cctv_and_enqueue",
@@ -143,7 +160,7 @@ def classify_cctv_object(self, object_name: str) -> dict:
     # 3) Search neighbors
     hits = search_image_from_bytes(b, top_k=top_k)
 
-    # 4) Keputusan klasifikasi (pakai helper yang sama)
+    # 4) Keputusan klasifikasi berbasis vektor
     info = decide_classification(
         hits,
         require_min_score=require_min_score,
@@ -157,13 +174,47 @@ def classify_cctv_object(self, object_name: str) -> dict:
     top1_score = float(info["top1_score"] or 0.0)
     criteria_list = info["criteria_list"] or []
     cmap = info["cmap"] or {}
+    meta_grade = info.get("meta") or {"label": None, "meaning": None}
     explanation = None
 
-    # 5) LLM explanation (opsional, hanya jika terklasifikasi)
-    if classified and letter:
-        explanation = _explain_grade_sync(letter, hits)
+    # 5) LLM gate: jika belum terklasifikasi oleh vektor → tanya LLM apakah tebu
+    if not classified:
+        try:
+            verdict = _run_async(judge_is_sugarcane, b, content_type or "image/jpeg")
+        except Exception as e:
+            logger.warning("LLM gate failed, skip: %s", e)
+            verdict = None
 
-    # 6) Simpan Report + jejak ProcessedFile (NULL jika tidak terklasifikasi)
+        if verdict is not None:
+            is_cane, llm_reason = verdict
+            if is_cane:
+                classified = True
+                logger.info("LLM gate: classified as sugarcane (no grade). reason=%s", llm_reason)
+
+    # 6) Jika sudah tebu tapi belum ada grade → minta LLM pilih grade
+    if classified and not letter:
+        try:
+            choose = _run_async(choose_grade, b, content_type or "image/jpeg")
+        except Exception:
+            choose = None
+
+        if choose:
+            letter, llm_reason = choose
+            # konsisten dengan SOP table
+            criteria_list = _criteria_for(letter)
+            cmap = {c["label"]: c["value"] for c in criteria_list}
+            meta_grade = GRADE_LABELS.get(letter, {"label": f"Grade {letter}", "meaning": ""})
+            if not explanation:
+                explanation = llm_reason
+
+    # 7) Explanation berbasis neighbors (opsional; hanya jika sudah punya grade)
+    if classified and letter:
+        try:
+            explanation = _run_async(explain_grade, letter, hits)
+        except Exception:
+            pass
+
+    # 8) Simpan Report + jejak ProcessedFile (NULL jika tidak terklasifikasi atau tidak ada grade)
     report_id = None
     try:
         with _db_session() as db:
@@ -174,17 +225,17 @@ def classify_cctv_object(self, object_name: str) -> dict:
                 content_type=content_type,
                 size=size,
 
-                grade=letter if classified else None,
-                pol=cmap.get("Pol % (Sukrosa)") if classified else None,
-                brix=cmap.get("Brix %") if classified else None,
-                sugar_yield=cmap.get("Rendemen Gula") if classified else None,
-                fiber=cmap.get("Serat") if classified else None,
-                freshness=cmap.get("Kesegaran") if classified else None,
-                cleanliness=cmap.get("Kebersihan") if classified else None,
-                maturity=cmap.get("Kematangan") if classified else None,
-                sugarcane_stalk=cmap.get("Batang") if classified else None,
-                classified=classified,
-                llm_explanation=explanation if classified else None,
+                grade=letter if (classified and letter) else None,
+                pol=cmap.get("Pol % (Sukrosa)") if (classified and letter) else None,
+                brix=cmap.get("Brix %") if (classified and letter) else None,
+                sugar_yield=cmap.get("Rendemen Gula") if (classified and letter) else None,
+                fiber=cmap.get("Serat") if (classified and letter) else None,
+                freshness=cmap.get("Kesegaran") if (classified and letter) else None,
+                cleanliness=cmap.get("Kebersihan") if (classified and letter) else None,
+                maturity=cmap.get("Kematangan") if (classified and letter) else None,
+                sugarcane_stalk=cmap.get("Batang") if (classified and letter) else None,
+                classified=bool(classified),
+                llm_explanation=explanation if (classified and letter and explanation) else None,
             )
             db.add(report)
 
@@ -210,8 +261,8 @@ def classify_cctv_object(self, object_name: str) -> dict:
         "report_id": report_id,
         "classified": classified,
         "grade": letter,
-        "confidence": round(confidence, 4) if classified else None,
+        "confidence": round(confidence, 4) if (classified and letter) else None,
         "top1_score": round(top1_score, 4) if hits else None,
-        "scores_by_grade": {k: round(v, 4) for k, v in by_grade.items()} if classified else {},
+        "scores_by_grade": {k: round(v, 4) for k, v in by_grade.items()} if (classified and letter) else {},
         "reason": None if classified else info["reason"],
     }
