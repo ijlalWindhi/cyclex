@@ -146,7 +146,7 @@ def get_file_detail(file_id: str):
         db.close()
 
 
-@router.get("/")
+@router.get("")
 def list_files(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=10, ge=1, le=100),
