@@ -196,7 +196,7 @@ def process_job(self, job_id: str) -> dict:
     tuned_object_name: Optional[str] = None
     tuned_meta: Optional[dict] = None
     try:
-        tuned_bytes, tuned_meta = tune_for_vision(img_bytes)
+        tuned_bytes, tuned_meta = tune_for_vision(img_bytes, panel_mode="fixed")
         # Keep original "tunning" path prefix for compatibility with existing consumers
         tuned_object_name = f"tunning/{object_name}"
         if tuned_object_name.count("tunning/") > 1:
