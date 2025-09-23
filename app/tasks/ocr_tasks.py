@@ -1,68 +1,106 @@
 from __future__ import annotations
 
-import logging, asyncio
-from datetime import datetime, timezone, timedelta
+import asyncio
 from contextlib import contextmanager
-
+from datetime import datetime, timezone, timedelta
+from typing import Dict, Optional
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from psycopg.errors import Error as PsycopgError
 
 from app.core.config import get_settings
 from app.db.session import SessionLocal
 from app.db import models
-
-from app.services.storage import get_object_bytes
+from app.services.storage import get_object_bytes, upload_bytes
 from app.services.ocr import read_overlay_fields
 from app.services.parser import canonical_text
 from app.services.vectorstore import upsert_text, upsert_image_from_bytes
-from app.services.storage import upload_bytes
 from app.services.image_tuning import tune_for_vision
 from app.tasks.celery_app import celery_app
 from app.services.llm import extract_overlay_fields
+from app.utils.logger import get_logger
 
 settings = get_settings()
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # -------------------------
-# Celery app (queue: ocr)
+# Helpers
 # -------------------------
+
+def _now_jkt() -> datetime:
+    """Return current time in UTC+7 (Asia/Jakarta equivalent offset)."""
+    return datetime.now(timezone(timedelta(hours=7)))
+
+
+def _run_async(coro_func, *args, **kwargs):
+    """
+    Run an async coroutine from a (sync) Celery worker.
+    Use asyncio.run; if an event loop exists, create a temporary loop.
+    """
+    try:
+        return asyncio.run(coro_func(*args, **kwargs))
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        try:
+            asyncio.set_event_loop(loop)
+            return loop.run_until_complete(coro_func(*args, **kwargs))
+        finally:
+            asyncio.set_event_loop(None)
+            loop.close()
+
+
 def _extract_individual_fields(fields: dict) -> dict:
-    """Extract individual fields from the OCR fields dictionary"""
-    extracted = {}
-    
-    # Map common field names to database columns
+    """
+    Purpose: Map heterogeneous OCR/LLM output keys to standardized DB columns.
+    Notes:
+      - Picks the first non-empty value among possible aliases per target field.
+      - Returns None for missing values.
+    """
+    extracted: Dict[str, Optional[str]] = {}
+
+    # Map common field names to database columns (ordered by preference)
     field_mapping = {
-        'license_plate': ['license_plate', 'no_polisi', 'plate_number'],
-        'quality_grade': ['grade', 'quality_grade', 'nilai_mutu', 'grade'],
-        'quality_grade_letter': ['grade_letter', 'quality_grade', 'nilai_mutu', 'grade'],
-        'quality_grade_code': ['grade_code', 'quality_code', 'kode_mutu', 'code'],
-        'no_spta': ['no_spta', 'spta', 'spta_number'],
-        'block_name': ['block_name', 'nama_blok', 'blok'],
-        'block_code': ['block_code', 'kode_blok', 'code'],
-        'timestamp_raw': ['timestamp_raw', 'waktu', 'datetime', 'time']
+        "license_plate": ["license_plate", "no_polisi", "plate_number"],
+        "quality_grade": ["grade", "quality_grade", "nilai_mutu"],
+        "quality_grade_letter": ["grade_letter", "quality_grade", "nilai_mutu"],
+        "quality_grade_code": ["grade_code", "quality_code", "kode_mutu", "code"],
+        "no_spta": ["no_spta", "spta", "spta_number"],
+        "block_name": ["block_name", "nama_blok", "blok"],
+        "block_code": ["block_code", "kode_blok", "code"],
+        "timestamp_raw": ["timestamp_raw", "waktu", "datetime", "time"],
     }
-    
-    for db_field, possible_keys in field_mapping.items():
-        for key in possible_keys:
+
+    for db_field, aliases in field_mapping.items():
+        val: Optional[str] = None
+        for key in aliases:
             if key in fields and fields[key]:
-                extracted[db_field] = str(fields[key])
+                val = str(fields[key])
                 break
-        else:
-            extracted[db_field] = None
-    
+        extracted[db_field] = val
+
     return extracted
+
 
 def _merge_fields_use_llm_when_diff(ocr: dict, llm: dict) -> dict:
     """
-    Gabungkan hasil OCR dan LLM. Untuk setiap field target, jika nilai LLM non-kosong
-    dan berbeda dengan OCR, pakai nilai LLM. Selain itu biarkan OCR apa adanya.
-    Field target mengikuti skema pipeline OCR.
+    Merge OCR & LLM results:
+      - For each target key, if LLM's value is non-empty and different from OCR, override with LLM.
+      - Keep other OCR values intact.
+      - Enforce consistency: grade == grade_letter when present.
     """
     if not llm:
         return ocr
 
-    merged = dict(ocr)  # copy
-    keys = ["license_plate", "grade_letter", "grade_code", "grade", "spta", "block_name", "block_code", "timestamp_raw"]
+    merged = dict(ocr)  # shallow copy
+    keys = [
+        "license_plate",
+        "grade_letter",
+        "grade_code",
+        "grade",
+        "spta",
+        "block_name",
+        "block_code",
+        "timestamp_raw",
+    ]
 
     for k in keys:
         v_ocr = (ocr.get(k) or "").strip() if isinstance(ocr.get(k), str) else (ocr.get(k) or "")
@@ -71,17 +109,18 @@ def _merge_fields_use_llm_when_diff(ocr: dict, llm: dict) -> dict:
             logger.info("OCR reconcile: override %s | ocr='%s' -> llm='%s'", k, v_ocr, v_llm)
             merged[k] = v_llm
 
-    # konsistensi: grade = grade_letter
+    # keep grade equal to grade_letter if present
     if merged.get("grade_letter") and merged.get("grade") != merged.get("grade_letter"):
         merged["grade"] = merged["grade_letter"]
 
     return merged
 
+
 @contextmanager
 def _db_session():
     """
-    Context manager: 1 task = 1 session (atau 1 fase = 1 session).
-    Selalu commit jika sukses, rollback jika gagal, dan close di akhir.
+    Context-managed SQLAlchemy session.
+    Commit on success; rollback on any failure; always close.
     """
     db = SessionLocal()
     try:
@@ -94,6 +133,10 @@ def _db_session():
         db.close()
 
 
+# -------------------------
+# Celery task
+# -------------------------
+
 @celery_app.task(
     name="app.tasks.ocr_tasks.process_job",
     bind=True,
@@ -104,14 +147,15 @@ def _db_session():
 )
 def process_job(self, job_id: str) -> dict:
     """
-    Pipeline:
-      1) Ambil job & file → unduh gambar dari MinIO
-      2) OCR panel hitam per-baris (psm 7) → parse 6 field
-      3) Simpan hasil ke DB (raw_text + fields + individual columns)
-      4) Bentuk teks kanonik (6 baris) → index ke Qdrant (text)
-      5) Jika ada grade: hitung fitur visual → index ke Qdrant (image)
+    OCR pipeline for a single file:
+      1) Load job & file metadata; mark job 'processing'
+      2) Download image → OCR overlay → optional LLM field extraction → reconcile
+      3) Persist OCR results to DB (raw_text + structured fields + denormalized columns)
+      4) Build canonical text (6 lines) → upsert to Qdrant (text)
+      5) If a grade is present → tune image → upsert to Qdrant (image)
+      6) Mark job 'done'
     """
-    # === Fase 1: ambil job+file & mark processing (transaksi singkat) ===
+    # === Phase 1: load job & file, mark "processing" (short transaction)
     with _db_session() as db:
         job: models.OcrJob | None = db.get(models.OcrJob, job_id)
         if not job:
@@ -119,22 +163,25 @@ def process_job(self, job_id: str) -> dict:
         job.status = "processing"
         job.engine = "tesseract"
         job.lang = settings.ocr_lang
-        job.started_at = datetime.now(timezone(timedelta(hours=7)))
+        job.started_at = _now_jkt()
+
         file: models.File | None = db.get(models.File, job.file_id)
         if not file:
             raise RuntimeError(f"File {job.file_id} not found for job {job_id}")
+
         bucket = file.bucket or settings.minio_bucket
         object_name = file.object_name
         file_id_str = str(file.id)
 
-    # === Fase 2: operasi berat di luar transaksi ===
+    # === Phase 2: I/O heavy work outside transaction
     img_bytes = get_object_bytes(bucket, object_name)
-    fields, raw_text = read_overlay_fields(img_bytes)
-    img_bytes = get_object_bytes(bucket, object_name)
+
+    # OCR (overlay ROI + multipass)
     fields, raw_text = read_overlay_fields(img_bytes)
 
+    # Optional: use LLM to extract overlay fields & reconcile with OCR
     try:
-        llm_fields = asyncio.run(extract_overlay_fields(img_bytes, content_type="image/jpeg"))
+        llm_fields = _run_async(extract_overlay_fields, img_bytes, content_type="image/jpeg")
     except Exception as e:
         llm_fields = None
         logger.warning("LLM overlay extract failed: %s", e)
@@ -144,11 +191,13 @@ def process_job(self, job_id: str) -> dict:
 
     individual_fields = _extract_individual_fields(fields)
 
-    tuned_bytes = None
-    tuned_object_name = None
-    tuned_meta = None
+    # Image tuning (nice-to-have; failure is non-fatal)
+    tuned_bytes: Optional[bytes] = None
+    tuned_object_name: Optional[str] = None
+    tuned_meta: Optional[dict] = None
     try:
         tuned_bytes, tuned_meta = tune_for_vision(img_bytes)
+        # Keep original "tunning" path prefix for compatibility with existing consumers
         tuned_object_name = f"tunning/{object_name}"
         if tuned_object_name.count("tunning/") > 1:
             tuned_object_name = tuned_object_name.replace("tunning/tunning/", "tunning/", 1)
@@ -156,38 +205,42 @@ def process_job(self, job_id: str) -> dict:
     except Exception as e:
         logger.exception("Tuning image failed: %s", e)
 
-    # === Fase 3: simpan hasil OCR ke DB (transaksi singkat) ===
+    # === Phase 3: persist OCR result on the job (short transaction)
     with _db_session() as db:
         job = db.get(models.OcrJob, job_id)
         if not job:
             raise RuntimeError(f"OCR job {job_id} not found (post OCR)")
         job.raw_text = raw_text
         job.fields = fields
-        job.license_plate = individual_fields['license_plate']
-        letter = individual_fields['quality_grade_letter'] or ''
-        code = individual_fields['quality_grade_code'] or ''
+
+        job.license_plate = individual_fields["license_plate"]
+
+        letter = individual_fields["quality_grade_letter"] or ""
+        code = individual_fields["quality_grade_code"] or ""
         if letter and code:
             job.quality_grade = f"{letter} / {code}"
         elif letter or code:
             job.quality_grade = letter or code
         else:
             job.quality_grade = None
+
         job.quality_grade_letter = letter
         job.quality_grade_code = code
-        job.no_spta = individual_fields['no_spta']
-        job.block_name = individual_fields['block_name']
-        job.block_code = individual_fields['block_code']
-        job.timestamp_info = individual_fields['timestamp_raw']
+        job.no_spta = individual_fields["no_spta"]
+        job.block_name = individual_fields["block_name"]
+        job.block_code = individual_fields["block_code"]
+        job.timestamp_info = individual_fields["timestamp_raw"]
 
-    # === Fase 4: buat dokumen kanonik & commit (transaksi singkat) ===
+    # === Phase 4: create canonical document & index text (short transactions)
     doc_text = canonical_text(fields)
+
     with _db_session() as db:
         doc = models.Document(file_id=file_id_str, text=doc_text, meta=fields)
         db.add(doc)
-        # setelah commit oleh context manager, doc.id sudah tersedia
-    doc_id: str
+
+    # Fetch latest doc id for this file (safe when 1 doc/file)
+    doc_id: str = ""
     with _db_session() as db:
-        # ambil id dokumen terakhir untuk file ini (aman jika 1 doc/file)
         last_doc = (
             db.query(models.Document)
             .filter(models.Document.file_id == file_id_str)
@@ -196,22 +249,22 @@ def process_job(self, job_id: str) -> dict:
         )
         doc_id = str(last_doc.id) if last_doc else ""
 
-    # index ke Qdrant (text)
+    # Index to Qdrant (text)
     try:
         if doc_id:
             upsert_text(doc_id, doc_text, fields)
     except Exception as e:
         logger.exception("Failed upsert_text to Qdrant: %s", e)
 
-    # Vector image (gunakan gambar hasil tuning jika ada)
+    # Vector image (use tuned image when available), only if we have grade
     try:
-        if individual_fields['quality_grade_letter'] or fields.get("grade_letter"):
+        if individual_fields["quality_grade_letter"] or fields.get("grade_letter"):
             source_bytes = tuned_bytes if tuned_bytes else img_bytes
             payload = {
                 "file_id": file_id_str,
-                "grade": individual_fields['quality_grade_letter'] or fields.get("grade_letter"),
-                "license_plate": individual_fields['license_plate'],
-                "block_name": individual_fields['block_name'],
+                "grade": individual_fields["quality_grade_letter"] or fields.get("grade_letter"),
+                "license_plate": individual_fields["license_plate"],
+                "block_name": individual_fields["block_name"],
                 "bucket": bucket,
                 "object_name": object_name,
                 "tuned_object_name": tuned_object_name or "",
@@ -222,14 +275,14 @@ def process_job(self, job_id: str) -> dict:
     except Exception as e:
         logger.exception("Failed upsert_image_vector to Qdrant: %s", e)
 
-    # === Fase 5: selesai (transaksi singkat) ===
+    # === Phase 5: finalize job (short transaction)
     try:
         with _db_session() as db:
             job = db.get(models.OcrJob, job_id)
             if not job:
                 raise RuntimeError(f"OCR job {job_id} not found (finalize)")
             job.status = "done"
-            job.finished_at = datetime.now(timezone(timedelta(hours=7)))
+            job.finished_at = _now_jkt()
     except (OperationalError, PsycopgError):
         raise
     except SQLAlchemyError as e:

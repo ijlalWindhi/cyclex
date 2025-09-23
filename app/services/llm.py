@@ -1,56 +1,201 @@
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import List, Optional, Tuple, Dict
+import json
+import re
+from base64 import b64encode
+import httpx
 from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_openai import ChatOpenAI
-from openai import OpenAI
-from base64 import b64encode
-import json, re, httpx
-from typing import Optional, Tuple, Dict, Any
 
 from app.core.config import get_settings
+from app.utils.logger import get_logger
 
 settings = get_settings()
+logger = get_logger(__name__)
+
+# -------------------------
+# Internal helpers
+# -------------------------
 
 def _make_llm() -> Optional[ChatOpenAI]:
     """
-    Prepare LLM OpenRouter (OpenAI-compatible) via LangChain.
-    Return None if API key is not available.
+    Prepare a LangChain ChatOpenAI client for OpenRouter (OpenAI-compatible).
+    Returns None if no API key is configured.
     """
     api_key = settings.openrouter_api_key
     if not api_key:
+        logger.warning("OpenRouter API key not found; LLM is disabled.")
         return None
-    base_url = settings.openrouter_base_url
-    model = settings.openrouter_model
-    site_url = settings.openrouter_site_url
-    app_title = settings.openrouter_app_name
 
-    # ChatOpenAI (langchain-openai)
-    llm = ChatOpenAI(
-        model=model,
-        api_key=api_key,
-        base_url=base_url,
-        default_headers={
-            "HTTP-Referer": site_url,
-            "X-Title": app_title,
-        },
-        temperature=0.2,
-        timeout=30.0,
-        max_retries=1,
-        max_tokens=160,
-    )
-    return llm
+    try:
+        return ChatOpenAI(
+            model=settings.openrouter_model,
+            api_key=api_key,
+            base_url=settings.openrouter_base_url,
+            default_headers={
+                "HTTP-Referer": settings.openrouter_site_url,
+                "X-Title": settings.openrouter_app_name,
+            },
+            temperature=0.2,
+            timeout=30.0,
+            max_retries=1,
+            max_tokens=160,
+        )
+    except Exception as exc:
+        logger.exception("Failed to initialize ChatOpenAI: %s", exc)
+        return None
+
+
+def _get_base_url() -> str:
+    """Resolve OpenRouter base URL with a safe default."""
+    return settings.openrouter_base_url or "https://openrouter.ai/api/v1"
+
+
+def _get_vision_model() -> str:
+    """Resolve default vision model (keep compatibility with existing behavior)."""
+    return settings.openrouter_vision_model or "google/gemini-2.0-flash-001"
+
+
+def _build_openrouter_headers() -> Optional[Dict[str, str]]:
+    """
+    Build common OpenRouter headers. Returns None if API key is missing.
+    """
+    api_key = settings.openrouter_api_key
+    if not api_key:
+        logger.warning("OpenRouter API key not found; vision endpoints are disabled.")
+        return None
+
+    headers: Dict[str, str] = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    if settings.openrouter_site_url:
+        headers["HTTP-Referer"] = settings.openrouter_site_url
+    if settings.openrouter_app_name:
+        headers["X-Title"] = settings.openrouter_app_name
+    return headers
+
+
+def _image_bytes_to_data_url(image_bytes: bytes, content_type: Optional[str]) -> str:
+    """Convert raw image bytes to a data URL for OpenRouter vision messages."""
+    ct = content_type or "image/jpeg"
+    return f"data:{ct};base64,{b64encode(image_bytes).decode()}"
+
+
+def _extract_text_from_content(content) -> str:
+    """
+    OpenRouter may return message.content as str or list of segments.
+    Normalize into a plain string.
+    """
+    if isinstance(content, list):
+        return "".join((c.get("text", "") for c in content if isinstance(c, dict))).strip()
+    if isinstance(content, str):
+        return content.strip()
+    return ""
+
+
+def _strip_json_fences(s: str) -> str:
+    """
+    Remove common markdown fences and leading 'json' language tags.
+    """
+    s = s.strip().strip("`")
+    s = s.replace("json\n", "").replace("\n", " ").strip()
+    return s
+
+
+def _extract_json_object(s: str) -> Optional[str]:
+    """
+    Try to extract a JSON object substring from a text blob.
+    """
+    s = _strip_json_fences(s)
+    m = re.search(r"\{.*\}", s, flags=re.DOTALL)
+    return (m.group(0) if m else s) or None
+
+
+async def _vision_chatcall(
+    system_prompt: str,
+    user_prompt: str,
+    image_data_url: str,
+    temperature: float = 0.0,
+    max_tokens: int = 220,
+    timeout_s: float = 35.0,
+) -> Optional[dict]:
+    """
+    Call OpenRouter /chat/completions with a vision model and return parsed JSON (dict).
+    Returns None on HTTP errors, empty content, or JSON parsing failures.
+    """
+    headers = _build_openrouter_headers()
+    if not headers:
+        return None
+
+    payload = {
+        "model": _get_vision_model(),
+        "messages": [
+            {"role": "system", "content": [{"type": "text", "text": system_prompt}]},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": user_prompt},
+                    {"type": "image_url", "image_url": {"url": image_data_url}},
+                ],
+            },
+        ],
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+
+    url = f"{_get_base_url()}/chat/completions"
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout_s) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+
+        if resp.status_code >= 400:
+            logger.error("OpenRouter HTTP %s: %s", resp.status_code, resp.text[:500])
+            return None
+
+        data = resp.json()
+        content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+        text = _extract_text_from_content(content)
+        if not text:
+            logger.warning("OpenRouter response contained empty content.")
+            return None
+
+        raw_json = _extract_json_object(text)
+        if not raw_json:
+            logger.error("Failed to locate JSON object in response: %s", text[:200])
+            return None
+
+        try:
+            return json.loads(raw_json)
+        except Exception as exc:
+            logger.error("JSON parse error: %s | raw: %s", exc, raw_json[:200])
+            return None
+
+    except httpx.RequestError as exc:
+        logger.error("OpenRouter request error: %s", exc)
+        return None
+    except Exception as exc:
+        logger.exception("Unexpected error during OpenRouter call: %s", exc)
+        return None
+
+
+# -------------------------
+# Public APIs
+# -------------------------
 
 async def explain_grade(letter: str, neighbors: List[dict]) -> Optional[str]:
     """
-    Get explanation based on top 3 neighbors only.
-    Return None if LLM is not configured.
+    Purpose: Provide a short explanation (max ~3 sentences) why the image
+    is classified as Grade {letter}, based on top-3 nearest neighbors.
+    Returns None if LLM is not configured or on error.
     """
     llm = _make_llm()
     if llm is None:
         return None
 
-    # resume top 3 neighbors for prompt
+    # summarize top-3 neighbors for the prompt (keep existing fields/shape)
     tops = [
         {
             "score": round(float(n.get("score", 0.0)), 4),
@@ -62,292 +207,181 @@ async def explain_grade(letter: str, neighbors: List[dict]) -> Optional[str]:
     ]
 
     prompt = (
-        "Anda adalah asisten QC tebu. Jelaskan singkat (maksimal 3 kalimat) "
-        f"mengapa gambar diklasifikasikan sebagai Grade {letter} "
-        "berdasarkan kemiripan visual dengan arsip."
-        f"\nTetangga teratas: {tops}"
-        "\nJawab dalam bahasa Indonesia."
+        "You are a sugarcane quality control assistant. Provide a concise explanation (maximum 3 sentences) "
+        f"explaining why this image is classified as Grade {letter} "
+        "based on its visual similarity to archived reference samples.\n\n"
+        f"Top nearest neighbors from database:\n{tops}\n\n"
+        "Focus on the specific visual characteristics and quality indicators that led to this grade classification. "
+        "Be technical and precise in your analysis."
+        "\nAnswer in Indonesian."
     )
 
     messages = [
-        SystemMessage(content="Jawab ringkas, teknis, dan akurat."),
+        SystemMessage(content="You are an expert in sugarcane quality assessment. Provide concise, technical, and accurate explanations based on visual analysis and similarity matching."),
         HumanMessage(content=prompt),
     ]
 
     try:
-        # LangChain async call
         resp = await llm.ainvoke(messages)
-        return resp.content if isinstance(resp.content, str) else str(resp.content)
-    except Exception:
+        content = resp.content if isinstance(resp.content, str) else str(resp.content)
+        return content
+    except Exception as exc:
+        logger.exception("explain_grade failed: %s", exc)
         return None
+
 
 async def judge_is_sugarcane(
     image_bytes: bytes,
     content_type: str = "image/jpeg",
 ) -> Optional[Tuple[bool, Optional[str]]]:
     """
-    Putuskan apakah gambar adalah tebu
-    Return:
-      (True, reason)  -> tebu
-      (False, reason) -> bukan tebu
-      None            -> LLM tidak tersedia / error
+    Purpose: Strict binary decision whether an image primarily shows sugarcane.
+    Returns:
+      (True, reason)   -> sugarcane
+      (False, reason)  -> not sugarcane
+      None             -> LLM not available or error
     """
-    api_key = settings.openrouter_api_key
-    if not api_key:
-        return None
-
-    base_url = settings.openrouter_base_url or "https://openrouter.ai/api/v1"
-    model = (
-        settings.openrouter_vision_model or "google/gemini-2.0-flash-001"
-    )
-
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    site_url = settings.openrouter_site_url
-    app_title = settings.openrouter_app_name
-    if site_url:
-        headers["HTTP-Referer"] = site_url
-    if app_title:
-        headers["X-Title"] = app_title
-
-    data_url = f"data:{content_type or 'image/jpeg'};base64,{b64encode(image_bytes).decode()}"
-
-    system_prompt = (
-        "You are a strict binary image auditor for sugarcane (tebu). "
-        "Decide if the image primarily shows sugarcane plants/stalks/leaves/field/harvest. "
-        "Reply ONLY valid JSON: {\"is_sugarcane\": true|false, \"reason\": \"short\"}."
-    )
-    user_prompt = (
-        "Determine if this image is sugarcane or not. "
-        "Answer strictly in JSON: {\"is_sugarcane\": true|false, \"reason\": \"...\"}."
-    )
-
-    messages = [
-        {"role": "system", "content": [{"type": "text", "text": system_prompt}]},
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": user_prompt},
-                {"type": "image_url", "image_url": {"url": data_url}},
-            ],
-        },
-    ]
-
-    payload = {"model": model, "messages": messages, "temperature": 0.0, "max_tokens": 120}
-
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
-            resp = await client.post(f"{base_url}/chat/completions", headers=headers, json=payload)
-        if resp.status_code >= 400:
+        data_url = _image_bytes_to_data_url(image_bytes, content_type)
+
+        system_prompt = (
+            "You are a strict binary image auditor for sugarcane (tebu). "
+            "Decide if the image primarily shows sugarcane plants/stalks/leaves/field/harvest. "
+            'Reply ONLY valid JSON: {"is_sugarcane": true|false, "reason": "short"}.'
+        )
+        user_prompt = (
+            'Determine if this image is sugarcane or not. '
+            'Answer strictly in JSON: {"is_sugarcane": true|false, "reason": "..."}.'  # noqa: E501
+        )
+
+        js = await _vision_chatcall(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            image_data_url=data_url,
+            temperature=0.0,
+            max_tokens=120,
+            timeout_s=35.0,
+        )
+        if js is None:
             return None
 
-        data = resp.json()
-        content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
-        if isinstance(content, list):
-            text = "".join([c.get("text", "") for c in content if isinstance(c, dict)])
-        else:
-            text = content or ""
-
-        if not text.strip():
-            return None
-
-        text = text.strip().strip("`").replace("json\n", "").strip()
-        m = re.search(r"\{.*\}", text, flags=re.DOTALL)
-        raw_json = m.group(0) if m else text
-
-        parsed = json.loads(raw_json)
-        return (bool(parsed.get("is_sugarcane")), parsed.get("reason"))
-    except Exception:
+        return (bool(js.get("is_sugarcane")), js.get("reason"))
+    except Exception as exc:
+        logger.exception("judge_is_sugarcane failed: %s", exc)
         return None
+
 
 async def choose_grade(
     image_bytes: bytes,
     content_type: str = "image/jpeg",
 ) -> Optional[Tuple[str, str]]:
     """
-    Pilih grade_letter ∈ {A,B,C} untuk gambar tebu.
-    Tidak meminta kriteria ke LLM; kriteria akan diisi dari SOP_TABLE di server.
-    Return:
-      ("A"|"B"|"C", reason) atau None bila gagal.
+    Purpose: Choose a discrete grade_letter in {A, B, C} for a sugarcane image.
+    Note: Criteria are enforced by prompt; server-side SOP_TABLE will provide
+    the actual business rules. Returns ("A"|"B"|"C", reason) or None on failure.
     """
-    api_key = settings.openrouter_api_key
-    if not api_key:
-        return None
-
-    base_url = settings.openrouter_base_url or "https://openrouter.ai/api/v1"
-    # Model vision gratis & stabil:
-    model = settings.openrouter_vision_model or "google/gemini-2.0-flash-001"
-
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    if settings.openrouter_site_url:
-        headers["HTTP-Referer"] = settings.openrouter_site_url
-    if settings.openrouter_app_name:
-        headers["X-Title"] = settings.openrouter_app_name
-
-    data_url = f"data:{content_type or 'image/jpeg'};base64,{b64encode(image_bytes).decode()}"
-
-    # Instruksi ringkas & keras agar hanya A/B/C
-    system_prompt = (
-        "You are a sugarcane (tebu) grading assistant. "
-        "Based on visual cues (stalk thickness/straightness, cleanliness, maturity signs), "
-        "choose a single grade_letter from {A,B,C}. "
-        "If uncertain, choose the most conservative lower grade. "
-        "Output strict JSON only: {\"grade_letter\":\"A|B|C\",\"reason\":\"short\"}."
-    )
-    user_prompt = (
-        "Select grade_letter for this sugarcane image. "
-        "Respond strictly in JSON: {\"grade_letter\":\"A|B|C\",\"reason\":\"...\"}."
-    )
-
-    messages = [
-        {"role": "system", "content": [{"type": "text", "text": system_prompt}]},
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": user_prompt},
-                {"type": "image_url", "image_url": {"url": data_url}},
-            ],
-        },
-    ]
-    payload = {"model": model, "messages": messages, "temperature": 0.0, "max_tokens": 120}
-
     try:
-        async with httpx.AsyncClient(timeout=35) as client:
-            resp = await client.post(f"{base_url}/chat/completions", headers=headers, json=payload)
-        if resp.status_code >= 400:
-            return None
+        data_url = _image_bytes_to_data_url(image_bytes, content_type)
 
-        data = resp.json()
-        content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
-        if isinstance(content, list):
-            text = "".join([c.get("text", "") for c in content if isinstance(c, dict)])
-        else:
-            text = content or ""
-        if not text.strip():
-            return None
+        system_prompt = (
+            "You are a sugarcane (tebu) grading assistant. "
+            "Based on visual cues (stalk thickness/straightness, cleanliness, maturity signs), "
+            "choose a single grade_letter from {A,B,C}. "
+            "If uncertain, choose the most conservative lower grade. "
+            'Output strict JSON only: {"grade_letter":"A|B|C","reason":"short"}.'
+        )
+        user_prompt = (
+            'Select grade_letter for this sugarcane image. '
+            'Respond strictly in JSON: {"grade_letter":"A|B|C","reason":"..."}.'
+        )
 
-        text = text.strip().strip("`").replace("json\n", "").strip()
-        m = re.search(r"\{.*\}", text, flags=re.DOTALL)
-        raw = m.group(0) if m else text
-        js = json.loads(raw)
+        js = await _vision_chatcall(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            image_data_url=data_url,
+            temperature=0.0,
+            max_tokens=120,
+            timeout_s=35.0,
+        )
+        if js is None:
+            return None
 
         letter = str(js.get("grade_letter", "")).strip().upper()
-        reason = js.get("reason")
-        if letter in ("A", "B", "C"):
-            return (letter, reason or "")
+        reason = str(js.get("reason") or "")
+        if letter in {"A", "B", "C"}:
+            return (letter, reason)
+        logger.warning("choose_grade: Invalid grade_letter returned: %r", letter)
         return None
-    except Exception:
+    except Exception as exc:
+        logger.exception("choose_grade failed: %s", exc)
         return None
-    
+
+
 async def extract_overlay_fields(
     image_bytes: bytes,
     content_type: str = "image/jpeg",
 ) -> Optional[Dict[str, str]]:
     """
-    Ekstrak field overlay dari gambar via OpenRouter (model vision gratis).
-    Mengembalikan dict dengan key yang SELALU sama dengan pipeline OCR:
+    Purpose: Extract overlay fields from weighbridge photo (black panel).
+    Always returns the same keys as the OCR pipeline; missing values are "".
+
+    Keys:
       - license_plate
       - grade_letter
       - grade_code
-      - grade            (duplikasi grade_letter)
+      - grade            (duplicate of grade_letter)
       - spta
       - block_name
       - block_code
       - timestamp_raw
-    Nilai yang tidak ditemukan: "" (string kosong).
-    Return None jika LLM tidak tersedia / error HTTP.
     """
-    api_key = settings.openrouter_api_key
-    if not api_key:
-        return None
-
-    base_url = settings.openrouter_base_url or "https://openrouter.ai/api/v1"
-    # Model vision gratis & multimodal yang stabil untuk /chat/completions
-    model = settings.openrouter_vision_model or "google/gemini-2.0-flash-001"
-
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    if settings.openrouter_site_url:
-        headers["HTTP-Referer"] = settings.openrouter_site_url
-    if settings.openrouter_app_name:
-        headers["X-Title"] = settings.openrouter_app_name
-
-    data_url = f"data:{content_type or 'image/jpeg'};base64,{b64encode(image_bytes).decode()}"
-
-    system_prompt = (
-        "You are an OCR post-processing assistant for a fixed overlay (black panel) on sugarcane weighbridge photos. "
-        "Extract ONLY these fields and normalize them. If a field is missing, return an empty string."
-    )
-    user_prompt = (
-        "Fields to extract as strict JSON keys (strings only):\n"
-        "- license_plate: Indonesian plate format like 'B 1234 ABC' (letters-upper, spaces normalized)\n"
-        "- grade_letter: one of A, B, C (single letter)\n"
-        "- grade_code: e.g., 'MT02' (MT + two digits, use '0' not 'O')\n"
-        "- grade: duplicate of grade_letter\n"
-        "- spta: numeric SPTA id (6+ digits), digits only\n"
-        "- block_name: cleaned text for block name\n"
-        "- block_code: like '12345678 / TSS-II HG' (or similar); keep roman II/III etc.\n"
-        "- timestamp_raw: a single human-readable timestamp line you see on the panel\n\n"
-        "Return STRICT JSON ONLY with exactly those keys. Do not include explanations."
-    )
-
-    messages = [
-        {"role": "system", "content": [{"type": "text", "text": system_prompt}]},
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": user_prompt},
-                {"type": "image_url", "image_url": {"url": data_url}},
-            ],
-        },
-    ]
-    payload = {
-        "model": model,
-        "messages": messages,
-        "temperature": 0.0,
-        "max_tokens": 220,
-    }
-
     try:
-        async with httpx.AsyncClient(timeout=35) as client:
-            resp = await client.post(f"{base_url}/chat/completions", headers=headers, json=payload)
-        if resp.status_code >= 400:
+        data_url = _image_bytes_to_data_url(image_bytes, content_type)
+
+        system_prompt = (
+            "You are an OCR post-processing assistant for a fixed overlay "
+            "(black panel) on sugarcane weighbridge photos. "
+            "Extract ONLY these fields and normalize them. "
+            "If a field is missing, return an empty string."
+        )
+        user_prompt = (
+            "Fields to extract as strict JSON keys (strings only):\n"
+            "- license_plate: Indonesian plate format like 'B 1234 ABC' (letters-upper, spaces normalized)\n"
+            "- grade_letter: one of A, B, C (single letter)\n"
+            "- grade_code: e.g., 'MT02' (MT + two digits, use '0' not 'O')\n"
+            "- grade: duplicate of grade_letter\n"
+            "- spta: numeric SPTA id (6+ digits), digits only\n"
+            "- block_name: cleaned text for block name\n"
+            "- block_code: like '12345678 / TSS-II HG' (or similar); keep roman II/III etc.\n"
+            "- timestamp_raw: a single human-readable timestamp line you see on the panel\n\n"
+            "Return STRICT JSON ONLY with exactly those keys. Do not include explanations."
+        )
+
+        js = await _vision_chatcall(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            image_data_url=data_url,
+            temperature=0.0,
+            max_tokens=220,
+            timeout_s=35.0,
+        )
+        if js is None:
             return None
-
-        data = resp.json()
-        content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
-
-        if isinstance(content, list):
-            text = "".join([c.get("text", "") for c in content if isinstance(c, dict)])
-        else:
-            text = content or ""
-        if not text.strip():
-            return None
-
-        text = text.strip().strip("`").replace("json\n", "").replace("\n", " ").strip()
-        m = re.search(r"\{.*\}", text)
-        raw = m.group(0) if m else text
-        js = json.loads(raw)
 
         out = {
             "license_plate": str(js.get("license_plate") or "").upper().strip(),
-            "grade_letter":  (str(js.get("grade_letter") or "").upper().strip()[:1] if js.get("grade_letter") else ""),
-            "grade_code":    str(js.get("grade_code") or "").upper().replace("O","0").strip(),
-            "grade":         "",
-            "spta":          re.sub(r"[^0-9]","", str(js.get("spta") or "")),
-            "block_name":    str(js.get("block_name") or "").strip(),
-            "block_code":    str(js.get("block_code") or "").upper().replace("|","/").replace("—","-").replace("–","-").strip(),
+            "grade_letter": (str(js.get("grade_letter") or "").upper().strip()[:1] if js.get("grade_letter") else ""),
+            "grade_code": str(js.get("grade_code") or "").upper().replace("O", "0").strip(),
+            "grade": "",
+            "spta": re.sub(r"[^0-9]", "", str(js.get("spta") or "")),
+            "block_name": str(js.get("block_name") or "").strip(),
+            "block_code": str(js.get("block_code") or "").upper().replace("|", "/").replace("—", "-").replace("–", "-").strip(),
             "timestamp_raw": str(js.get("timestamp_raw") or "").strip(),
         }
-        if out["grade_letter"] in ("A","B","C"):
+        if out["grade_letter"] in {"A", "B", "C"}:
             out["grade"] = out["grade_letter"]
+
         return out
-    except Exception:
+    except Exception as exc:
+        logger.exception("extract_overlay_fields failed: %s", exc)
         return None
