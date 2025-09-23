@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import secrets
 from datetime import datetime, timedelta, timezone
+from typing import Optional, Union
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from app.db.models import User, UserOTP
 from app.core.security import hash_password, verify_password
@@ -30,8 +32,54 @@ def _utcnow() -> datetime:
     return datetime.now(timezone(timedelta(hours=7)))
 
 
+# ---------------- internal helpers (support sync & async sessions) ----------------
+
+async def _get_last_otp(
+    db: Union[AsyncSession, Session],
+    user_id,
+    purpose: str,
+) -> Optional[UserOTP]:
+    if isinstance(db, AsyncSession):
+        stmt = (
+            select(UserOTP)
+            .where(UserOTP.user_id == user_id, UserOTP.purpose == purpose)
+            .order_by(UserOTP.created_at.desc())
+            .limit(1)
+        )
+        res = await db.execute(stmt)
+        return res.scalars().first()
+    # sync Session
+    return (
+        db.query(UserOTP)
+        .filter(UserOTP.user_id == user_id, UserOTP.purpose == purpose)
+        .order_by(UserOTP.created_at.desc())
+        .limit(1)
+        .first()
+    )
+
+
+async def _inc_fail_count(db: Union[AsyncSession, Session], otp: UserOTP) -> None:
+    if isinstance(db, AsyncSession):
+        await db.execute(
+            update(UserOTP).where(UserOTP.id == otp.id).values(fail_count=otp.fail_count + 1)
+        )
+    else:
+        db.query(UserOTP).filter(UserOTP.id == otp.id).update(
+            {"fail_count": otp.fail_count + 1}
+        )
+
+
+async def _mark_used(db: Union[AsyncSession, Session], otp: UserOTP, when: datetime) -> None:
+    if isinstance(db, AsyncSession):
+        await db.execute(update(UserOTP).where(UserOTP.id == otp.id).values(used_at=when))
+    else:
+        db.query(UserOTP).filter(UserOTP.id == otp.id).update({"used_at": when})
+
+
+# ----------------------------------- public APIs -----------------------------------
+
 async def create_and_send_otp(
-    db: AsyncSession,
+    db: Union[AsyncSession, Session],
     user: User,
     purpose: str = "login",
 ) -> UserOTP:
@@ -46,14 +94,7 @@ async def create_and_send_otp(
 
     try:
         # Fetch latest OTP for anti-spam cooldown
-        stmt = (
-            select(UserOTP)
-            .where(UserOTP.user_id == user.id, UserOTP.purpose == purpose)
-            .order_by(UserOTP.created_at.desc())
-            .limit(1)
-        )
-        res = await db.execute(stmt)
-        last: UserOTP | None = res.scalars().first()
+        last: UserOTP | None = await _get_last_otp(db, user.id, purpose)
 
         if (
             last
@@ -77,7 +118,11 @@ async def create_and_send_otp(
             last_sent_at=now,
         )
         db.add(otp)
-        await db.flush()  # ensure `otp.id` available if needed downstream
+        # ensure `otp.id` available if needed downstream
+        if isinstance(db, AsyncSession):
+            await db.flush()
+        else:
+            db.flush()
 
         # Compose and send email (Indonesian text preserved as user-facing copy)
         subject = f"{settings.app_name} OTP"
@@ -89,7 +134,7 @@ async def create_and_send_otp(
         )
 
         await send_email(user.email, subject, body)
-        logger.info("OTP created & email sent: user_id=%s purpose=%s otp_id=%s", user.id, purpose, otp.id)
+        logger.info("OTP created & email sent: user_id=%s purpose=%s otp_id=%s", user.id, purpose, getattr(otp, "id", None))
         return otp
 
     except Exception as exc:
@@ -98,7 +143,7 @@ async def create_and_send_otp(
 
 
 async def verify_otp(
-    db: AsyncSession,
+    db: Union[AsyncSession, Session],
     user: User,
     code: str,
     purpose: str,
@@ -116,14 +161,7 @@ async def verify_otp(
 
     try:
         # Fetch latest OTP
-        stmt = (
-            select(UserOTP)
-            .where(UserOTP.user_id == user.id, UserOTP.purpose == purpose)
-            .order_by(UserOTP.created_at.desc())
-            .limit(1)
-        )
-        res = await db.execute(stmt)
-        otp: UserOTP | None = res.scalars().first()
+        otp: UserOTP | None = await _get_last_otp(db, user.id, purpose)
 
         if not otp:
             logger.info("verify_otp: no OTP found (user_id=%s purpose=%s)", user.id, purpose)
@@ -140,19 +178,12 @@ async def verify_otp(
 
         # Check code
         if not verify_password(code, otp.code_hash):
-            await db.execute(
-                update(UserOTP)
-                .where(UserOTP.id == otp.id)
-                .values(fail_count=otp.fail_count + 1)
-            )
-            # flush is optional here; let caller commit transaction
+            await _inc_fail_count(db, otp)
             logger.info("verify_otp: wrong code (otp_id=%s) fail_count=%s", otp.id, otp.fail_count + 1)
             return False
 
         # Mark as used
-        await db.execute(
-            update(UserOTP).where(UserOTP.id == otp.id).values(used_at=now)
-        )
+        await _mark_used(db, otp, now)
         logger.info("verify_otp: success (otp_id=%s)", otp.id)
         return True
 
