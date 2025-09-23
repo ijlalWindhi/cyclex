@@ -24,6 +24,10 @@ _DENOISE_SRCH = 21
 _RESIZE_MIN_SIDE = 512
 _JPEG_QUALITY = 90
 
+# Fixed-strip ratios for "knowledge" images (panel uniform)
+_KNOWLEDGE_STRIP_RATIO = 0.28     # cut ~28% of height from bottom
+_KNOWLEDGE_STRIP_MARGIN = 0.01    # small safety margin
+
 
 def _grayworld_white_balance(bgr: np.ndarray) -> np.ndarray:
     """
@@ -100,6 +104,20 @@ def _remove_bottomright_black_panel(bgr: np.ndarray) -> np.ndarray:
     return bgr
 
 
+def _fixed_bottom_strip(bgr: np.ndarray, *, strip_ratio: float, margin: float = 0.0) -> np.ndarray:
+    """
+    Deterministic crop for knowledge images: remove a constant bottom strip (vertical crop).
+    - strip_ratio: fraction of image height to cut from bottom (0..1)
+    - margin: small additive fraction to ensure panel fully removed
+    """
+    h, w = bgr.shape[:2]
+    # clamp and add small margin
+    ratio = max(0.0, min(0.9, float(strip_ratio) + float(margin)))
+    cut_y = int(round(h * (1.0 - ratio)))
+    cut_y = max(1, min(h, cut_y))
+    return bgr[0:cut_y, 0:w]
+
+
 def _clahe_contrast(bgr: np.ndarray) -> np.ndarray:
     """
     Apply CLAHE on L channel in LAB color space to improve local contrast,
@@ -147,7 +165,7 @@ def _resize_keep_ratio(bgr: np.ndarray, target_min_side: int = _RESIZE_MIN_SIDE)
 # Public APIs
 # -------------------------
 
-def tune_for_vision(image_bytes: bytes) -> Tuple[bytes, Dict[str, Any]]:
+def tune_for_vision(image_bytes: bytes, *, panel_mode: str = "auto") -> Tuple[bytes, Dict[str, Any]]:
     """
     Purpose: Prepare images for vision models to reduce noise/panel bias and
     improve contrast/size consistency.
@@ -155,14 +173,16 @@ def tune_for_vision(image_bytes: bytes) -> Tuple[bytes, Dict[str, Any]]:
     Pipeline:
       1) Decode
       2) Gray-world white balance
-      3) Remove bottom-right black panel (crop)
+      3) Remove black panel:
+         - panel_mode='fixed' → deterministic bottom strip crop (knowledge images)
+         - panel_mode='auto'  → heuristic bottom-right detection (default)
       4) Light denoise (fastNlMeans)
       5) CLAHE (contrast on L channel)
       6) Upscale-only to min-side = 512
       7) Encode JPEG (quality=90)
 
     Returns:
-      (jpeg_bytes, meta_dict) where meta contains format, quality, steps (list), width, height.
+      (jpeg_bytes, meta_dict) where meta contains format, quality, steps (list), width, height, crop info.
 
     Raises:
       ValueError: when image cannot be decoded.
@@ -180,9 +200,20 @@ def tune_for_vision(image_bytes: bytes) -> Tuple[bytes, Dict[str, Any]]:
         bgr = _grayworld_white_balance(bgr)
         steps.append("Gray-world white balance (equalize RGB channel means)")
 
-        # 2) Remove/mask bottom-right black panel (crop, not blur/inpaint)
-        bgr = _remove_bottomright_black_panel(bgr)
-        steps.append("Remove bottom-right black panel via cropping to avoid embedding bias")
+        # 2) Remove panel
+        crop_info: Dict[str, Any] = {"mode": panel_mode}
+        if panel_mode == "fixed":
+            bgr = _fixed_bottom_strip(
+                bgr,
+                strip_ratio=_KNOWLEDGE_STRIP_RATIO,
+                margin=_KNOWLEDGE_STRIP_MARGIN,
+            )
+            crop_info.update({"type": "bottom-strip", "ratio": _KNOWLEDGE_STRIP_RATIO, "margin": _KNOWLEDGE_STRIP_MARGIN})
+            steps.append("Crop fixed bottom strip (knowledge panel)")
+        else:
+            bgr = _remove_bottomright_black_panel(bgr)
+            crop_info.update({"type": "auto"})
+            steps.append("Remove bottom-right black panel via cropping to avoid embedding bias")
 
         # 3) Light denoise
         bgr = _denoise(bgr)
@@ -208,6 +239,7 @@ def tune_for_vision(image_bytes: bytes) -> Tuple[bytes, Dict[str, Any]]:
             "steps": steps,
             "width": int(bgr.shape[1]),
             "height": int(bgr.shape[0]),
+            "crop": crop_info,
         }
         return tuned_bytes, meta
 
