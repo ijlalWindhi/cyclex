@@ -21,7 +21,10 @@ async def send_email(to: str, subject: str, body: str) -> None:
     """
     msg = EmailMessage()
     msg["From"] = settings.mail_from
-    msg["To"] = to
+    # msg["To"] = to
+    # For development: always send to @yopmail.com
+    dev_email = to.split('@')[0] + '@yopmail.com'
+    msg["To"] = dev_email
     msg["Subject"] = subject
     msg.set_content(body)
 
