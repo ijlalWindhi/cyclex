@@ -112,7 +112,7 @@ def get_file_detail(file_id: str):
             no_spta=ocr_job.no_spta if ocr_job else None,
             block_name=ocr_job.block_name if ocr_job else None,
             block_code=ocr_job.block_code if ocr_job else None,
-            timestamp=formatted_timestamp,
+            timestamp=ocr_job.timestamp_info if ocr_job else None,
             started_at=(
                 format_time_for_display(ocr_job.started_at, fmt="%d-%m-%Y %H:%M:%S")
                 if ocr_job and ocr_job.started_at else None
