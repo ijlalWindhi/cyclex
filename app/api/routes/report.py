@@ -11,7 +11,7 @@ from app.core.config import get_settings
 from app.db import models
 from app.db.session import SessionLocal
 from app.schemas.schemas import ReportDetailResponse, ReportListItem
-from app.services.llm import choose_grade, explain_grade, judge_is_sugarcane
+from app.services.llm import choose_grade, explain_grade, judge_is_sugarcane, judge_and_grade
 from app.services.storage import presigned_get, upload_bytes
 from app.services.vectorstore import _embed_image_from_bytes, search_image_from_bytes
 from app.utils.classify import decide_classification
@@ -365,38 +365,32 @@ async def classify_sugarcane(file: UploadFile = File(...)):
     explanation: Optional[str] = None
 
     # LLM gate (binary)
-    if not classified:
+    llm_pack = None
+    if not classified or (classified and not letter):
         try:
-            verdict = await judge_is_sugarcane(b, file.content_type or "image/jpeg")
-            if verdict is not None:
-                is_cane, llm_reason = verdict
-                if is_cane:
-                    classified = True  # sugarcane, but no grade yet
-                    logger.info("LLM gate: classified as sugarcane (no grade). reason=%s", llm_reason)
+            llm_pack = await judge_and_grade(b, file.content_type or "image/jpeg")
         except Exception as e:
-            logger.warning("LLM gate failed, skip: %s", e)
+            logger.warning("LLM combined gate failed, skip: %s", e)
+            llm_pack = None
 
-    # LLM grade selection
-    if classified and not letter:
-        try:
-            choose = await choose_grade(b, file.content_type or "image/jpeg")
-        except Exception:
-            choose = None
+    if not classified:
+        if llm_pack is not None and llm_pack.get("is_sugarcane"):
+            classified = True
+            letter_from_llm = (llm_pack.get("grade_letter") or "").strip().upper()
+            if letter_from_llm in {"A", "B", "C"}:
+                letter = letter_from_llm
+                explanation = llm_pack.get("grade_reason") or llm_pack.get("reason") or None
 
-        if choose:
-            letter, llm_reason = choose
-            criteria_list = criteria_for(letter)  # SOP-consistent
-            cmap = {c["label"]: c["value"] for c in criteria_list}
-            meta = GRADE_LABELS.get(letter, {"label": f"Grade {letter}", "meaning": ""})
-            if not explanation:
-                explanation = llm_reason
+    if classified and not letter and llm_pack is not None:
+        letter_from_llm = (llm_pack.get("grade_letter") or "").strip().upper()
+        if letter_from_llm in {"A", "B", "C"}:
+            letter = letter_from_llm
+            explanation = llm_pack.get("grade_reason") or llm_pack.get("reason") or None
 
-    # Neighbor-based explanation if graded
     if classified and letter:
-        try:
-            explanation = await explain_grade(letter, hits)
-        except Exception:
-            explanation = None
+        criteria_list = criteria_for(letter)  # SOP-consistent
+        cmap = {c["label"]: c["value"] for c in criteria_list}
+        meta = GRADE_LABELS.get(letter, {"label": f"Grade {letter}", "meaning": ""})
 
     # Upload original file to MinIO
     object_name = f"reports/{uuid4()}_{file.filename}"

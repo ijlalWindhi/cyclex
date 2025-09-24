@@ -7,12 +7,15 @@ from base64 import b64encode
 import httpx
 from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_openai import ChatOpenAI
+from hashlib import sha256
 
 from app.core.config import get_settings
 from app.utils.logger import get_logger
 
 settings = get_settings()
 logger = get_logger(__name__)
+
+_VISION_CACHE: Dict[str, dict] = {}
 
 # -------------------------
 # Internal helpers
@@ -181,9 +184,80 @@ async def _vision_chatcall(
         return None
 
 
+def _hash_bytes(b: bytes) -> str:
+    return sha256(b).hexdigest()
+
 # -------------------------
 # Public APIs
 # -------------------------
+
+async def judge_and_grade(
+    image_bytes: bytes,
+    content_type: str = "image/jpeg",
+) -> Optional[Dict[str, object]]:
+    """
+    SINGLE CALL:
+      - Decide whether the image is sugarcane
+      - If sugarcane, determine grade {A|B|C} (conservative when in doubt)
+    Return (dict) with keys:
+      {
+        "is_sugarcane": bool,
+        "reason": str,                # reason for is_sugarcane
+        "grade_letter": "A|B|C"|"",   # "" if not sugarcane / uncertain
+        "grade_reason": str           # reason for grade, "" if none
+      }
+    """
+    try:
+        key = _hash_bytes(image_bytes) + "|" + (content_type or "image/jpeg")
+        if key in _VISION_CACHE:
+            return _VISION_CACHE[key]
+
+        data_url = _image_bytes_to_data_url(image_bytes, content_type)
+
+        system_prompt = (
+            "You are a strict auditor and grader for sugarcane (tebu). "
+            "First, decide if the image primarily shows sugarcane plants/stalks/leaves/field/harvest. "
+            "If and only if it is sugarcane, choose a single grade_letter from {A,B,C} "
+            "based on visual cues (stalk thickness/straightness, cleanliness, maturity). "
+            "If uncertain about grade, choose the most conservative lower grade. "
+            'Output STRICT JSON ONLY with keys: '
+            '{"is_sugarcane":true|false,'
+            '"reason":"...",'
+            '"grade_letter":"A"|"B"|"C"|"",'
+            '"grade_reason":"..."} '
+            "Use empty string for grade_letter and grade_reason when not sugarcane."
+        )
+        user_prompt = (
+            "Evaluate the provided image. Respond ONLY valid JSON with exactly the keys described. "
+            "Language for reasons: Indonesian (singkat, teknis)."
+        )
+
+        js = await _vision_chatcall(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            image_data_url=data_url,
+            temperature=0.0,
+            max_tokens=220,
+            timeout_s=35.0,
+        )
+        if js is None:
+            return None
+
+        out = {
+            "is_sugarcane": bool(js.get("is_sugarcane")),
+            "reason": str(js.get("reason") or "").strip(),
+            "grade_letter": str(js.get("grade_letter") or "").strip().upper(),
+            "grade_reason": str(js.get("grade_reason") or "").strip(),
+        }
+        if out["grade_letter"] not in {"A", "B", "C"}:
+            out["grade_letter"] = ""
+
+        _VISION_CACHE[key] = out
+        return out
+    except Exception as exc:
+        logger.exception("judge_and_grade failed: %s", exc)
+        return None
+
 
 async def explain_grade(letter: str, neighbors: List[dict]) -> Optional[str]:
     """
@@ -242,30 +316,10 @@ async def judge_is_sugarcane(
       None             -> LLM not available or error
     """
     try:
-        data_url = _image_bytes_to_data_url(image_bytes, content_type)
-
-        system_prompt = (
-            "You are a strict binary image auditor for sugarcane (tebu). "
-            "Decide if the image primarily shows sugarcane plants/stalks/leaves/field/harvest. "
-            'Reply ONLY valid JSON: {"is_sugarcane": true|false, "reason": "short"}.'
-        )
-        user_prompt = (
-            'Determine if this image is sugarcane or not. '
-            'Answer strictly in JSON: {"is_sugarcane": true|false, "reason": "..."}.'  # noqa: E501
-        )
-
-        js = await _vision_chatcall(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            image_data_url=data_url,
-            temperature=0.0,
-            max_tokens=120,
-            timeout_s=35.0,
-        )
-        if js is None:
+        res = await judge_and_grade(image_bytes, content_type)
+        if res is None:
             return None
-
-        return (bool(js.get("is_sugarcane")), js.get("reason"))
+        return (bool(res["is_sugarcane"]), res.get("reason") or "")
     except Exception as exc:
         logger.exception("judge_is_sugarcane failed: %s", exc)
         return None
@@ -281,36 +335,12 @@ async def choose_grade(
     the actual business rules. Returns ("A"|"B"|"C", reason) or None on failure.
     """
     try:
-        data_url = _image_bytes_to_data_url(image_bytes, content_type)
-
-        system_prompt = (
-            "You are a sugarcane (tebu) grading assistant. "
-            "Based on visual cues (stalk thickness/straightness, cleanliness, maturity signs), "
-            "choose a single grade_letter from {A,B,C}. "
-            "If uncertain, choose the most conservative lower grade. "
-            'Output strict JSON only: {"grade_letter":"A|B|C","reason":"short"}.'
-        )
-        user_prompt = (
-            'Select grade_letter for this sugarcane image. '
-            'Respond strictly in JSON: {"grade_letter":"A|B|C","reason":"..."}.'
-        )
-
-        js = await _vision_chatcall(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            image_data_url=data_url,
-            temperature=0.0,
-            max_tokens=120,
-            timeout_s=35.0,
-        )
-        if js is None:
+        res = await judge_and_grade(image_bytes, content_type)
+        if res is None:
             return None
-
-        letter = str(js.get("grade_letter", "")).strip().upper()
-        reason = str(js.get("reason") or "")
+        letter = res.get("grade_letter") or ""
         if letter in {"A", "B", "C"}:
-            return (letter, reason)
-        logger.warning("choose_grade: Invalid grade_letter returned: %r", letter)
+            return (letter, res.get("grade_reason") or res.get("reason") or "")
         return None
     except Exception as exc:
         logger.exception("choose_grade failed: %s", exc)

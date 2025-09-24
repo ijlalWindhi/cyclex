@@ -13,7 +13,7 @@ from app.db import models
 
 from app.services.storage import list_objects, get_object_bytes_with_meta
 from app.services.vectorstore import search_image_from_bytes, _embed_image_from_bytes
-from app.services.llm import explain_grade, judge_is_sugarcane, choose_grade
+from app.services.llm import explain_grade, judge_is_sugarcane, choose_grade, judge_and_grade
 from app.utils.grading import criteria_for, GRADE_LABELS
 from app.tasks.celery_app import celery_app
 from app.utils.classify import decide_classification
@@ -223,42 +223,30 @@ def classify_cctv_object(self, object_name: str) -> Dict[str, object]:
     meta_grade = info.get("meta") or {"label": None, "meaning": None}
     explanation: Optional[str] = None
 
-    # 5) LLM gate: ask if it's sugarcane when vector decision says "not classified"
-    if not classified:
+    # 5) If not classified, call LLM gate (is it sugarcane?)
+    llm_pack = None
+    if (not classified) or (classified and not letter):
         try:
-            verdict = _run_async(judge_is_sugarcane, b, content_type or "image/jpeg")
+            llm_pack = _run_async(judge_and_grade, b, content_type or "image/jpeg")
         except Exception as e:
-            logger.warning("LLM gate failed, skip: %s", e)
-            verdict = None
+            logger.warning("LLM combined gate failed, skip: %s", e)
+            llm_pack = None
 
-        if verdict is not None:
-            is_cane, llm_reason = verdict
-            if is_cane:
-                classified = True
-                logger.info("LLM gate: classified as sugarcane (no grade). reason=%s", llm_reason)
+    if not classified:
+        # If LLM unavailable, use vector result (not classified)
+        if llm_pack is not None and llm_pack.get("is_sugarcane"):
+            classified = True
+            letter_from_llm = (llm_pack.get("grade_letter") or "").strip().upper()
+            if letter_from_llm in {"A", "B", "C"}:
+                letter = letter_from_llm
+                explanation = llm_pack.get("grade_reason") or llm_pack.get("reason") or None
 
-    # 6) Already sugarcane but no grade → ask LLM to choose grade
-    if classified and not letter:
-        try:
-            choose = _run_async(choose_grade, b, content_type or "image/jpeg")
-        except Exception:
-            choose = None
-
-        if choose:
-            letter, llm_reason = choose
-            # keep consistent with SOP table
-            criteria_list = criteria_for(letter)
-            cmap = {c["label"]: c["value"] for c in criteria_list}
-            meta_grade = GRADE_LABELS.get(letter, {"label": f"Grade {letter}", "meaning": ""})
-            if not explanation:
-                explanation = llm_reason
-
-    # 7) Optional explanation based on neighbors (only if grade is known)
-    if classified and letter:
-        try:
-            explanation = _run_async(explain_grade, letter, hits)
-        except Exception:
-            pass
+    # 6) If already classified but no grade, use the same LLM result (no extra call)
+    if classified and not letter and llm_pack is not None:
+        letter_from_llm = (llm_pack.get("grade_letter") or "").strip().upper()
+        if letter_from_llm in {"A", "B", "C"}:
+            letter = letter_from_llm
+            explanation = llm_pack.get("grade_reason") or llm_pack.get("reason") or None
 
     # 8) Persist Report and ProcessedFile trail
     report_id: Optional[str] = None
