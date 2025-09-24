@@ -71,6 +71,11 @@ class Settings(BaseSettings):
     openrouter_site_url: str = Field(default="http://localhost", alias="OPENROUTER_SITE_URL")
     openrouter_app_name: str = Field(default="CycleX Gen-AI SGN", alias="OPENROUTER_APP_NAME")
 
+    # Ollama
+    ollama_base_url: str = Field(default="http://localhost:11434", alias="OLLAMA_BASE_URL")
+    ollama_text_model: str = Field(default="deepseek-r1:8b", alias="OLLAMA_TEXT_MODEL")
+    ollama_vision_model: str = Field(default="qwen2.5vl:latest", alias="OLLAMA_VISION_MODEL")
+
     class Config:
         env_file = ".env"
         extra = "ignore"

@@ -184,6 +184,149 @@ async def _vision_chatcall(
         return None
 
 
+# ---------- Ollama helpers (tambahan) ----------
+
+def _get_ollama_base_url() -> str:
+    """
+    Resolve Ollama base URL. Default: http://localhost:11434
+    """
+    return settings.ollama_base_url or "http://localhost:11434"
+
+
+def _get_ollama_model() -> str:
+    """
+    Resolve default Ollama vision model (e.g., 'llava:13b', 'qwen2.5vl:latest', 'qwen2.5-vl:7b').
+    """
+    return settings.ollama_vision_model or "qwen2.5vl:latest"
+
+
+async def _vision_chatcall_ollama(
+    system_prompt: str,
+    user_prompt: str,
+    image_data_url: str,
+    temperature: float = 0.0,
+    max_tokens: int = 220,
+    timeout_s: float = 35.0,
+) -> Optional[dict]:
+    """
+    Call Ollama /api/chat with a vision-capable local model and return parsed JSON (dict).
+    Expecting Ollama multimodal format:
+      POST /api/chat
+      {
+        "model": "<vision-model>",
+        "messages": [
+          {"role":"system","content":"..."},
+          {"role":"user","content":"...", "images": ["data:image/...;base64,..."]}
+        ],
+        "options": {"temperature": ..., "num_predict": max_tokens}
+      }
+    """
+    url = f"{_get_ollama_base_url().rstrip('/')}/api/chat"
+
+    img_b64 = image_data_url
+    if isinstance(img_b64, str) and img_b64.startswith("data:"):
+        try:
+            img_b64 = img_b64.split(",", 1)[1]  # keep only pure base64
+        except Exception:
+            logger.warning("Failed to strip data URL prefix; using original string")
+
+    # Defensive trim (whitespace/newlines sometimes sneak in)
+    if isinstance(img_b64, str):
+        img_b64 = img_b64.strip()
+
+    payload = {
+        "model": _get_ollama_model(),
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt, "images": [img_b64]},
+        ],
+        "options": {
+            "temperature": temperature,
+            "num_predict": max_tokens,
+        },
+        "stream": False,
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout_s) as client:
+            resp = await client.post(url, json=payload)
+
+        if resp.status_code >= 400:
+            logger.error("Ollama HTTP %s: %s", resp.status_code, resp.text[:500])
+            return None
+
+        data = resp.json()
+        # Ollama chat returns {"message":{"content":"..."}}
+        text = (data.get("message") or {}).get("content", "") or ""
+        text = text.strip()
+        if not text:
+            logger.warning("Ollama response contained empty content.")
+            return None
+
+        raw_json = _extract_json_object(text)
+        if not raw_json:
+            logger.error("Failed to locate JSON object in Ollama response: %s", text[:200])
+            return None
+
+        try:
+            return json.loads(raw_json)
+        except Exception as exc:
+            logger.error("JSON parse error (Ollama): %s | raw: %s", exc, raw_json[:200])
+            return None
+
+    except httpx.RequestError as exc:
+        logger.error("Ollama request error: %s", exc)
+        return None
+    except Exception as exc:
+        logger.exception("Unexpected error during Ollama call: %s", exc)
+        return None
+
+
+async def _text_chatcall_ollama(
+    system_prompt: str,
+    user_prompt: str,
+    temperature: float = 0.2,
+    max_tokens: int = 200,
+    timeout_s: float = 30.0,
+) -> Optional[str]:
+    """
+    Text-only chat via Ollama. Useful for explain_grade-like prompts.
+    """
+    url = f"{_get_ollama_base_url().rstrip('/')}/api/chat"
+    model = settings.ollama_text_model or "deepseek-r1:8b"
+
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "options": {
+            "temperature": temperature,
+            "num_predict": max_tokens,
+        },
+        "stream": False,
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout_s) as client:
+            resp = await client.post(url, json=payload)
+
+        if resp.status_code >= 400:
+            logger.error("Ollama (text) HTTP %s: %s", resp.status_code, resp.text[:500])
+            return None
+
+        data = resp.json()
+        text = (data.get("message") or {}).get("content", "") or ""
+        return text.strip() or None
+    except httpx.RequestError as exc:
+        logger.error("Ollama (text) request error: %s", exc)
+        return None
+    except Exception as exc:
+        logger.exception("Unexpected error during Ollama (text) call: %s", exc)
+        return None
+
+
 def _hash_bytes(b: bytes) -> str:
     return sha256(b).hexdigest()
 
@@ -232,6 +375,9 @@ async def judge_and_grade(
             "Language for reasons: Indonesian (singkat, teknis)."
         )
 
+        # >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+        # CHOOSE ONE (comment/uncomment):
+        # OpenRouter (default):
         js = await _vision_chatcall(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
@@ -240,6 +386,17 @@ async def judge_and_grade(
             max_tokens=220,
             timeout_s=35.0,
         )
+        # Ollama (local):
+        # js = await _vision_chatcall_ollama(
+        #     system_prompt=system_prompt,
+        #     user_prompt=user_prompt,
+        #     image_data_url=data_url,
+        #     temperature=0.0,
+        #     max_tokens=220,
+        #     timeout_s=35.0,
+        # )
+        # <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+
         if js is None:
             return None
 
@@ -267,7 +424,38 @@ async def explain_grade(letter: str, neighbors: List[dict]) -> Optional[str]:
     """
     llm = _make_llm()
     if llm is None:
-        return None
+        # Fallback to Ollama (text) if configured
+        tops = [
+            {
+                "score": round(float(n.get("score", 0.0)), 4),
+                "grade": (n.get("payload") or {}).get("grade"),
+                "file_id": (n.get("payload") or {}).get("file_id"),
+                "block_name": (n.get("payload") or {}).get("block_name"),
+            }
+            for n in neighbors[:3]
+        ]
+        prompt = (
+            "You are a sugarcane quality control assistant. Provide a concise explanation (maximum 3 sentences) "
+            f"explaining why this image is classified as Grade {letter} "
+            "based on its visual similarity to archived reference samples.\n\n"
+            f"Top nearest neighbors from database:\n{tops}\n\n"
+            "Focus on the specific visual characteristics and quality indicators that led to this grade classification. "
+            "Be technical and precise in your analysis."
+            "\nAnswer in Indonesian."
+        )
+        try:
+            # >>>>>>> Toggle: use Ollama text if OpenRouter not available
+            content = await _text_chatcall_ollama(
+                system_prompt="You are an expert in sugarcane quality assessment. Provide concise, technical, and accurate explanations based on visual analysis and similarity matching.",
+                user_prompt=prompt,
+                temperature=0.2,
+                max_tokens=160,
+                timeout_s=30.0,
+            )
+            return content
+        except Exception as exc:
+            logger.exception("explain_grade (ollama) failed: %s", exc)
+            return None
 
     # summarize top-3 neighbors for the prompt (keep existing fields/shape)
     tops = [
@@ -387,6 +575,9 @@ async def extract_overlay_fields(
             "Return STRICT JSON ONLY with exactly those keys. Do not include explanations."
         )
 
+        # >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+        # CHOOSE ONE (comment/uncomment):
+        # OpenRouter (default):
         js = await _vision_chatcall(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
@@ -395,6 +586,17 @@ async def extract_overlay_fields(
             max_tokens=220,
             timeout_s=35.0,
         )
+        # Ollama (local):
+        # js = await _vision_chatcall_ollama(
+        #     system_prompt=system_prompt,
+        #     user_prompt=user_prompt,
+        #     image_data_url=data_url,
+        #     temperature=0.0,
+        #     max_tokens=220,
+        #     timeout_s=35.0,
+        # )
+        # <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+
         if js is None:
             return None
 
