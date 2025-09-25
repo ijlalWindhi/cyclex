@@ -9,8 +9,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
 RUN apt-get update && apt-get install -y --no-install-recommends \
         tzdata \
         tesseract-ocr tesseract-ocr-eng tesseract-ocr-ind \
-        libgl1 libglib2.0-0 libsm6 libxrender1 libxext6 \
-        build-essential gcc \
+        # libgl1 libglib2.0-0 libsm6 libxrender1 libxext6 \
+        # build-essential gcc \
     && ln -snf /usr/share/zoneinfo/$TZ /etc/localtime \
     && echo $TZ > /etc/timezone \
     && rm -rf /var/lib/apt/lists/*
