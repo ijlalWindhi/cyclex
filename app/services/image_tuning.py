@@ -3,6 +3,9 @@ from __future__ import annotations
 from typing import Tuple, Dict, Any
 import cv2
 import numpy as np
+import hashlib
+from pathlib import Path
+from datetime import datetime
 
 from app.utils.logger import get_logger
 
@@ -27,6 +30,36 @@ _JPEG_QUALITY = 90
 # Fixed-strip ratios for "knowledge" images (panel uniform)
 _KNOWLEDGE_STRIP_RATIO = 0.28     # cut ~28% of height from bottom
 _KNOWLEDGE_STRIP_MARGIN = 0.01    # small safety margin
+
+# ============ DEBUG HELPERS (tuning) ============
+def _mk_tune_debug_dir(image_bytes: bytes) -> str | None:
+    """
+    Aktifkan dengan SGN_TUNE_DEBUG=1 (opsional SGN_TUNE_DEBUG_DIR untuk base folder).
+    Folder per-run: <base>/YYYYmmdd-HHMMSS_<hash8>/
+    """
+    h  = hashlib.sha1(image_bytes).hexdigest()[:8]
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    base = Path("./tune_debug")
+    try:
+        dst = base / f"{ts}_{h}"
+        dst.mkdir(parents=True, exist_ok=True)
+        return str(dst)
+    except Exception:
+        try:
+            dst = Path("/tmp/tune_debug") / f"{ts}_{h}"
+            dst.mkdir(parents=True, exist_ok=True)
+            return str(dst)
+        except Exception:
+            return None
+
+def _tune_dbg_save_np(dirpath: str | None, name: str, img: np.ndarray) -> None:
+    if not dirpath:
+        return
+    try:
+        cv2.imwrite(str(Path(dirpath) / name), img)
+    except Exception:
+        pass
+# ================================================
 
 
 def _grayworld_white_balance(bgr: np.ndarray) -> np.ndarray:
@@ -113,7 +146,7 @@ def _fixed_bottom_strip(bgr: np.ndarray, *, strip_ratio: float, margin: float = 
     h, w = bgr.shape[:2]
     # clamp and add small margin
     ratio = max(0.0, min(0.9, float(strip_ratio) + float(margin)))
-    cut_y = int(round(h * (1.0 - ratio)))
+    cut_y = int(round(h * (0.99 - ratio)))
     cut_y = max(1, min(h, cut_y))
     return bgr[0:cut_y, 0:w]
 
@@ -191,6 +224,8 @@ def tune_for_vision(image_bytes: bytes, *, panel_mode: str = "auto") -> Tuple[by
     try:
         arr = np.frombuffer(image_bytes, np.uint8)
         bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        _tune_dbg_dir = _mk_tune_debug_dir(image_bytes)
+        _tune_dbg_save_np(_tune_dbg_dir, "00_input.jpg", bgr)
         if bgr is None:
             raise ValueError("Invalid image bytes for tuning")
 
@@ -198,6 +233,7 @@ def tune_for_vision(image_bytes: bytes, *, panel_mode: str = "auto") -> Tuple[by
 
         # 1) White balance (Gray-world)
         bgr = _grayworld_white_balance(bgr)
+        _tune_dbg_save_np(_tune_dbg_dir, "10_white_balance.jpg", bgr)
         steps.append("Gray-world white balance (equalize RGB channel means)")
 
         # 2) Remove panel
@@ -209,22 +245,27 @@ def tune_for_vision(image_bytes: bytes, *, panel_mode: str = "auto") -> Tuple[by
                 margin=_KNOWLEDGE_STRIP_MARGIN,
             )
             crop_info.update({"type": "bottom-strip", "ratio": _KNOWLEDGE_STRIP_RATIO, "margin": _KNOWLEDGE_STRIP_MARGIN})
+            _tune_dbg_save_np(_tune_dbg_dir, "20_after_crop.jpg", bgr)
             steps.append("Crop fixed bottom strip (knowledge panel)")
         else:
             bgr = _remove_bottomright_black_panel(bgr)
             crop_info.update({"type": "auto"})
+            _tune_dbg_save_np(_tune_dbg_dir, "20_after_crop.jpg", bgr)
             steps.append("Remove bottom-right black panel via cropping to avoid embedding bias")
 
         # 3) Light denoise
         bgr = _denoise(bgr)
+        _tune_dbg_save_np(_tune_dbg_dir, "30_denoise.jpg", bgr)
         steps.append("Light denoise (fastNlMeans) preserving texture")
 
         # 4) CLAHE on L channel (LAB)
         bgr = _clahe_contrast(bgr)
+        _tune_dbg_save_np(_tune_dbg_dir, "40_clahe.jpg", bgr)
         steps.append("Adaptive contrast (CLAHE on LAB-L channel)")
 
         # 5) Resize (upscale-only) to ensure min-side = 512
         bgr = _resize_keep_ratio(bgr, target_min_side=_RESIZE_MIN_SIDE)
+        _tune_dbg_save_np(_tune_dbg_dir, "50_resize.jpg", bgr)
         steps.append(f"Upscale-only resize (min-side = {_RESIZE_MIN_SIDE}) for model consistency")
 
         # 6) Encode to JPEG (quality=90)
@@ -241,6 +282,7 @@ def tune_for_vision(image_bytes: bytes, *, panel_mode: str = "auto") -> Tuple[by
             "height": int(bgr.shape[0]),
             "crop": crop_info,
         }
+        _tune_dbg_save_np(_tune_dbg_dir, "50_resize.jpg", bgr)
         return tuned_bytes, meta
 
     except Exception as exc:
