@@ -180,14 +180,14 @@ def process_job(self, job_id: str) -> dict:
     fields, raw_text = read_overlay_fields(img_bytes)
 
     # Optional: use LLM to extract overlay fields & reconcile with OCR
-    try:
-        llm_fields = _run_async(extract_overlay_fields, img_bytes, content_type="image/jpeg")
-    except Exception as e:
-        llm_fields = None
-        logger.warning("LLM overlay extract failed: %s", e)
+    # try:
+    #     llm_fields = _run_async(extract_overlay_fields, img_bytes, content_type="image/jpeg")
+    # except Exception as e:
+    #     llm_fields = None
+    #     logger.warning("LLM overlay extract failed: %s", e)
 
-    if llm_fields:
-        fields = _merge_fields_use_llm_when_diff(fields, llm_fields)
+    # if llm_fields:
+    #     fields = _merge_fields_use_llm_when_diff(fields, llm_fields)
 
     individual_fields = _extract_individual_fields(fields)
 
