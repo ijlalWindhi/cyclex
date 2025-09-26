@@ -238,34 +238,27 @@ def _clean_block_name(part: str) -> str:
     return name if name else "-"
 
 def _parse_block_code(part: str, full_text: str) -> str:
-    p = (
-        part.upper().replace("IIG", "II HG").replace("IHK", "I HG")
-        .replace("|", "/").replace("O", "0").replace("TRI", "TRT")
-        .replace("—", "-").replace("–", "-")
-    )
-    roman = r"(?:I{1,3}|1{1,3}|I1|1I)"
-    typ = rf"(?:T[RS]S|TRT)\s*[- ]\s*{roman}"
-    suf = r"(?:HG|KD)"
-    joined = p
-    whole = full_text.upper().replace("|", "/").replace("O", "0")
+    seg_line = None
+    for ln in full_text.splitlines():
+        if KBLOK_LBL.search(ln):
+            seg_line = ln
+            break
 
-    def _find_num(s: str): return re.search(r"\b\d{6,9}\b", s)
-    num = _find_num(joined) or _find_num(whole)
-    spat = re.search(rf"{typ}\s*(?:/)?\s*{suf}\b", joined) or re.search(rf"{typ}\s*(?:/)?\s*{suf}\b", whole)
-    tpat = re.search(rf"{typ}\b", joined) or re.search(rf"{typ}\b", whole)
+    if seg_line is None:
+        return part.strip()
 
-    if num:
-        if spat:
-            rtxt = _norm_spaces(re.sub(r"1", "I", spat.group(0)).replace(" - ", "-").replace(" -", "-").replace("- ", "-"))
-            return f"{num.group(0)} / {rtxt}"
-        if tpat:
-            rtxt = _norm_spaces(re.sub(r"1", "I", tpat.group(0)).replace(" - ", "-").replace(" -", "-").replace("- ", "-"))
-            end = re.search(r"\b(HG|KD)\b", joined) or re.search(r"\b(HG|KD)\b", whole)
-            tag = end.group(1) if end else "HG"
-            return f"{num.group(0)} / {rtxt} {tag}"
-        return num.group(0)
+    if ":" in seg_line:
+        seg = seg_line.split(":", 1)[1].strip()
+    else:
+        seg = re.sub(rf"(?i)^.*{KBLOK_LBL.pattern}", "", seg_line, count=1).strip()
 
-    return _norm_spaces(re.sub(r"[^A-Z0-9 /_-]+", " ", joined))
+    m = re.search(r"\b(\d{6,9})\b\s*/\s*([A-Za-z].*)", seg)
+    if m:
+        num = m.group(1)
+        right = m.group(2).strip()
+        return f"{num} / {right}"
+
+    return seg
 
 def _cut_from_dow_or_time(s: str) -> str:
     if (m := DOW_RE.search(s)):  return _norm_spaces(s[m.start():])
@@ -298,7 +291,7 @@ def _tz_label_from_text(s: str) -> str:
 def _canon_timestamp(ts_line: str) -> str:
     s = _fix_chars(ts_line).replace("|", " ").replace("’", "").replace("‘", "")
     s = _cut_from_dow_or_time(s)
-    s = s.replace("GMT+O", "GMT+0").replace("GMT+ 0700", "GMT+0700").replace("GMT +0700", "GMT+0700").replace(".", ":")
+    s = s.replace("GMT+O", "GMT+0").replace("GMT+ 0700", "GMT+0700").replace("GMT +0700", "GMT+0700").replace("GMT-0700", "GMT+0700").replace(".", ":")
 
     if (hm := TIME_RE.search(s)):
         hh, mm, ss = _hms_from_text(hm.group(0))
