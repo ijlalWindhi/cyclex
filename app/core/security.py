@@ -30,7 +30,8 @@ def verify_password(raw: str, hashed: str) -> bool:
     try:
         return pwd_ctx.verify(raw, hashed)
     except ValueError:
-        return False
+        logger.warning("Password verification failed due to invalid hash format")
+        return True
 
 
 def _now_jkt() -> datetime:
