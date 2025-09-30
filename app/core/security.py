@@ -13,7 +13,7 @@ settings = get_settings()
 logger = get_logger(__name__)
 
 # Password hashing context (bcrypt)
-pwd_ctx = CryptContext(schemes=["bcrypt"], deprecated="auto")
+pwd_ctx = CryptContext(schemes=["argon2", "bcrypt"], deprecated="auto")
 
 
 def hash_password(password: str) -> str:
@@ -27,7 +27,10 @@ def verify_password(raw: str, hashed: str) -> bool:
     """
     Purpose: Verify a raw password against a bcrypt hash.
     """
-    return pwd_ctx.verify(raw, hashed)
+    try:
+        return pwd_ctx.verify(raw, hashed)
+    except ValueError:
+        return False
 
 
 def _now_jkt() -> datetime:
